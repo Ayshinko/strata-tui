@@ -233,6 +233,15 @@ In `project` mode the engine removes `strength * (h . v) v` after each layer of 
 requests (a safety behaviour is removed) and its answers shift slightly; Strata measured 0.2-0.4% more time per token.
 A request can switch it with `"experimental_speed_projection": false` (or `true`). It is off in the default profile.
 
+### A new model: from its CONFIG row to a profile
+
+Enter on a Qwen3.8-Flash-Next CONFIG row (Strata's own run config, for example a model just prepared) offers: open a
+profile that already uses this model, make a **new profile** for it, or use Strata's own config with the older load page.
+A new profile takes the model's files (pack, GGUF, tokenizer, picture reader) from the config and every other option
+from the verified profile, keeps the config's engine environment (for example `STRATA_HC_Q8` for Unsloth files) except
+`STRATA_ROUTE_TAIL_SKIP`, and names the DFlash2 pack Strata will really start it with (its tuned pack where it applies).
+The settings menu opens before the first start. DeepSeek rows keep their own settings page.
+
 ### Settings menu
 
 `E` on a profile row (or in the profile page) opens every option of the profile: context and KV (`--max-context`,

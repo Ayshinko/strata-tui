@@ -321,6 +321,20 @@ def set_vision_tokens(p: dict, text: str) -> None:
 
 # --- environment
 
+def _tail_skip_put(p: dict, text: str) -> None:
+    """STRATA_ROUTE_TAIL_SKIP: unset = the engine default (rank 7 on CUDA serve), 0 = off, 1-9 = the rank (src/core/expert_source.cpp
+    tail_skip_rank: any other value is read as 0)."""
+    t = str(text).strip().lower()
+    env = p.setdefault("env", {})
+    if t in ("default", ""):
+        env.pop("STRATA_ROUTE_TAIL_SKIP", None)
+        return
+    n = _int(t, "STRATA_ROUTE_TAIL_SKIP")
+    if not 0 <= n <= 9:
+        raise Invalid("STRATA_ROUTE_TAIL_SKIP: default, 0 (off) or a rank 1-9 (the engine reads anything else as 0)")
+    env["STRATA_ROUTE_TAIL_SKIP"] = str(n)
+
+
 def _route_prior_put(p: dict, text: str) -> None:
     x = _float(text, "STRATA_ROUTE_PRIOR")
     if not 0 <= x <= 2.0:
@@ -501,6 +515,12 @@ ITEMS: list[Item] = [
          lambda p: (p.get("env") or {}).get("STRATA_ROUTE_PRIOR", "(not set = off)"), _route_prior_put,
          choices=("0", "1.5", "2.0"), free=True, hint="0-2.0",
          restore=_copy_key(("env", "STRATA_ROUTE_PRIOR"))),
+    Item("route_tail_skip", "4 VRAM & experts", "STRATA_ROUTE_TAIL_SKIP",
+         "Skips a missed expert that every token of a verify window routes at this rank or lower (default 7 on CUDA): +10-20% decode on 12-16 GB cards, "
+         "answers differ slightly. Strata's setup turns it off (0) for Unsloth files whose experts are all in RAM, to keep them closer to the file.",
+         lambda p: (p.get("env") or {}).get("STRATA_ROUTE_TAIL_SKIP", "default (7 = on)"), _tail_skip_put,
+         choices=("default", "0", "7"), free=True, hint="default, 0 (off) or 1-9",
+         restore=_copy_key(("env", "STRATA_ROUTE_TAIL_SKIP"))),
     # 5 refusal control
     Item("refusal", "5 Refusal vector", "refusal vector",
          "Removes the model's refusal direction (Strata's experimental speed projection). The model declines far fewer requests: a safety behaviour is removed and you are responsible for the output; Strata measured 0.2-0.4% more time per token.",
@@ -581,7 +601,7 @@ TITLES = {
     "prefill": "Prompt chunk size", "vision": "Images", "vision_device": "Image reader on", "vision_tokens": "Tokens per image",
     "drafting": "Drafter", "df2_gate": "Adaptive DFlash2 window", "tuned_pack": "Tuned drafter pack", "draft_model": "DFlash2 pack", "mtp_draft_vocab": "Draft vocabulary", "spec": "Draft window",
     "draft_conf": "DFlash2 confidence", "draft_fallback": "Fallback drafter", "spec_min_p": "MTP confidence",
-    "vram_reserve": "VRAM reserve", "expert_cache": "Experts in VRAM", "route_prior": "Prefer cached experts",
+    "vram_reserve": "VRAM reserve", "expert_cache": "Experts in VRAM", "route_prior": "Prefer cached experts", "route_tail_skip": "Skip missed tail experts",
     "refusal": "Refusal vector", "refusal_vector": "Vector file", "refusal_scale": "Strength", "refusal_layers": "Layers",
     "port": "API port",
 }

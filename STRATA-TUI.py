@@ -2889,6 +2889,126 @@ def delete_profile(item: Item | None) -> str:
     return f"moved to {dest}"
 
 
+# ---------------------------------------------------------------------------
+# a Strata config (a CONFIG row) -> a profile: the same settings menu for every Qwen3.8-Flash-Next model
+
+FLASH_NEXT_FAMILIES = ("qwen", "unsloth", "gyro")
+
+
+def profile_from_config(item: Item) -> dict:
+    """A new profile for the model of a Strata run config: the model's files (pack, GGUF, tokenizer, picture reader) from
+    the config, every other option from the verified settings. The config's own engine environment is kept (for example
+    STRATA_HC_Q8 for Unsloth files) except STRATA_ROUTE_TAIL_SKIP, which the settings menu shows as its own option."""
+    cfg = item.cfg or {}
+    args = [str(a) for a in cfg.get("args") or []]
+    flag = lambda f: _prof.flag_value(args, f)
+    if not flag("--pack") or not flag("--native") or not cfg.get("tokenizer"):
+        raise _prof.ProfileError("this Strata config names no --pack, --native or tokenizer")
+    prof = json.loads(json.dumps(_set.verified()))
+    prof["name"] = re.sub(r"\s+·\s+\d+K$", "", item.title).strip()      # the row's "· 52K" is Strata's context, not the profile's
+    prof["model_name"] = cfg.get("model_name") or item.path.stem
+    prof["model"] = {k: v for k, v in (("pack", flag("--pack")), ("native", flag("--native")), ("ple_gguf", flag("--ple-gguf")),
+                                        ("expert_profile", flag("--expert-profile")), ("tokenizer", cfg.get("tokenizer"))) if v}
+    vision = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None
+    if vision and vision.get("mmproj"):
+        prof["vision"] = {"mode": "gpu" if vision.get("gpu") else "cpu", "mmproj": vision["mmproj"],
+                          "threads": int(vision.get("threads", 6)), "max_tokens": int(vision.get("max_tokens", 300))}
+    else:
+        prof["vision"] = {"mode": "off"}
+        prof["args"] = _prof.without(prof["args"], ["--vision"])
+    env = dict(prof.get("env") or {})
+    env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items() if k != "STRATA_ROUTE_TAIL_SKIP"})
+    prof["env"] = env
+    prof.pop("drafter_options", None)
+    pack = strata_draft_pack(prof)
+    if pack and _prof.flag_value(prof["args"], "--draft-model") is not None:
+        i = prof["args"].index("--draft-model")
+        prof["args"][i + 1] = pack
+    _prof.validate(prof)
+    return prof
+
+
+def strata_draft_pack(prof: dict) -> str | None:
+    """The DFlash2 pack Strata itself will start this profile with on this PC (strata_control/drafting.py: the tuned pack
+    where the model and card class have one and it is here, else the stock one), so the profile names what really runs.
+    None when it cannot be told (another Strata version, no card answer)."""
+    try:
+        from strata_control import drafting as D
+        backend, archs = D.detect_hardware()
+        argv = _prof.engine_argv(prof, ROOT)
+        data_dir = D.data_dir_of(argv)
+        folder = _prof.active_engine_folder(COMPONENTS_DIR)
+        exe = str(folder / ("strata.exe" if os.name == "nt" else "strata")) if folder else None
+        cfg = {"args": argv, "model_name": prof["model_name"], "gpu": 0}
+        vram = D.card_vram_mib(cfg, backend, archs)
+        tuned = D.tuned_applies(backend, prof["model_name"], archs, args=argv, vram_mib=vram)
+        pack = D.pack_path(data_dir, exe, model_name=prof["model_name"], backend=backend, tuned=tuned)
+        return str(pack) if Path(pack).is_file() else None
+    except Exception:  # noqa: BLE001 - keep the verified pack; the live line still shows what really ran
+        return None
+
+
+def new_profile_id(model_name: str) -> str:
+    """A free file name for a new profile of this model: the model name without the family prefix, then -2, -3..."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", model_name.removeprefix("qwen3.8-flash-next-")).strip("-.") or "model"
+    stem = stem[:56]
+    pid, n = stem, 2
+    while (PROFILES_DIR / f"{pid}.json").exists() or _prof.is_protected(Path(f"{pid}.json")):
+        pid, n = f"{stem}-{n}", n + 1
+    return pid
+
+
+def config_profile_page(item: Item) -> None:
+    """Enter on a Qwen3.8-Flash-Next CONFIG row: open one of its profiles, make a new profile (verified options, then the
+    settings menu before the first start), or use Strata's own config as before."""
+    model = (item.cfg or {}).get("model_name")
+    mine = [x for x in profile_items() if x.profile and x.profile.get("model_name") == model]
+    options = [("open", x) for x in mine] + [("new", None), ("strata", None)]
+    pos, error = 0, ""
+    width = max(60, shutil.get_terminal_size((120, 40)).columns - 2)
+    while True:
+        lines = [BOLD + item.title + RESET, DIM + f"Strata config: {item.path}" + RESET, ""]
+        if not mine:
+            lines += ["No profile uses this model yet.", ""]
+        for i, (kind, x) in enumerate(options):
+            mark = ">" if i == pos else " "
+            text = {"open": lambda: f"Open profile: {x.profile['name']}  ({x.profile_path.name})",
+                    "new": lambda: "New profile for this model (your verified options; the settings menu opens before the first start)",
+                    "strata": lambda: "Use Strata's own config (the older load page: context, vision, VRAM only)"}[kind]()
+            lines.append(f"{BOLD if i == pos else ''}{mark} {text}{RESET}")
+        if error:
+            lines += ["", RED + error + RESET]
+        lines += ["", "↑/↓ Select   Enter Choose   Esc Back"]
+        request_clear()
+        paint("\n".join(cell_clip(x, width) for x in lines) + "\n")
+        key = (read_key() or "").lower()
+        error = ""
+        if key == "up":
+            pos = (pos - 1) % len(options)
+        elif key == "down":
+            pos = (pos + 1) % len(options)
+        elif key in ("esc", "b", "q"):
+            return
+        elif key == "enter":
+            kind, x = options[pos]
+            if kind == "open":
+                profile_page(x)
+                return
+            if kind == "strata":
+                start_via_options(item)
+                return
+            try:
+                prof = profile_from_config(item)
+                path = _prof.save_as(PROFILES_DIR, new_profile_id(prof["model_name"]), prof)
+            except (_prof.ProfileError, OSError) as e:
+                error = f"no profile made: {e}"
+                continue
+            append_log(f"Profile {path} made from {item.path}")
+            made = settings_page(path) or profile_item(path, _prof.load(path))
+            profile_page(made)
+            return
+
+
 def restart_profile(path: Path) -> None:
     """Stops the model this TUI started, then starts the profile again."""
     rt = runtime_load() or {}
@@ -3170,6 +3290,9 @@ def main():
             request_clear()
             if item.kind == "profile" and item.profile is not None:
                 profile_page(item)
+                request_clear()
+            elif item.kind == "config" and item.status == "READY" and item.family in FLASH_NEXT_FAMILIES:
+                config_profile_page(item)
                 request_clear()
             elif item.kind == "config" and item.status == "READY":
                 start_via_options(item)
