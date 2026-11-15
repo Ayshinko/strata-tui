@@ -1721,24 +1721,10 @@ def status_color(status: str) -> str:
 _LAST_MENU: str | None = None
 
 
-def drafter_display(items: list[Item], pos: int) -> str:
-    """The main menu's one drafter line: the drafter of the selected [profile] row (the running one, or the first profile in
-    the list when a row of another kind is selected), said in the words the settings menu shows (pack_name)."""
-    prof = None
-    cur = items[pos] if 0 <= pos < len(items) else None
-    if cur is not None and cur.kind == "profile" and cur.profile:
-        prof = cur.profile
-    if prof is None:
-        rt = runtime_load() or {}
-        if rt.get("profile"):
-            try:
-                prof = _prof.load(Path(rt["profile"]))
-            except (OSError, ValueError):
-                prof = None
-    if prof is None:
-        prof = next((x.profile for x in items if x.kind == "profile" and x.profile), None)
+def drafter_text(prof: dict | None) -> str:
+    """The drafter a profile starts with, in the words the settings menu shows (pack_name for a drafter pack)."""
     if not prof:
-        return "unknown (no profile in the list)"
+        return "unknown (no profile)"
     mode = prof.get("drafting", "auto")
     if mode != "dflash2":
         return mode + " (Strata's own drafter options apply at every start)"
@@ -1749,6 +1735,27 @@ def _label(label: str, text: str, width: int = 18) -> str:
     """One line of the head of the menu: a label in one column, its answer after it."""
     return "{0}{1}".format(label.ljust(width) + " ", text)
 
+
+def drafter_lines(items: list[Item], pos: int, live) -> list[str]:
+    """The drafter lines of the menu, each on its own line and each saying what it is about:
+
+    "Drafter (running)" is the ENGINE's own answer - what the engine that is up now was started with, read from its
+      start line in the engine log (live_status reads that line for the live status line, and the same answer is used
+      here), so a profile that was never started is never mistaken for it.  Nothing is shown when no engine is up.
+    "Drafter (profile)" is the setting of the profile the cursor is on, and only then; when the cursor is not on a
+      [profile] row there is no such line, because a config or a GGUF row has no drafter setting of its own.
+    """
+    out = []
+    if live:
+        answer = live[4] if len(live) > 4 else None
+        out.append(_label("Drafter (running):", answer["shown"] if answer else
+                          "unknown: this TUI could not read the engine log of the running engine"))
+    cur = items[pos] if 0 <= pos < len(items) else None
+    if cur is not None and cur.kind == "profile":
+        out.append(_label("Drafter (profile):", drafter_text(cur.profile)))
+    return out
+
+
 def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count: int,
                 show_unsupported: bool, notice: str) -> bool:
     """Builds the menu and paints it when it differs from what is on screen (the live line refreshes it). True when painted."""
@@ -1756,12 +1763,12 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
     live = LIVE.get() if LIVE is not None else None
     if LIVE is None:
         running = running_status([x for x in items if x.kind == "config"])
-        live = (running[0], running[1], "", []) if running else None
+        live = (running[0], running[1], "", [], None) if running else None
     lines: list[str] = []
 
     lines.append(BOLD + "STRATA" + RESET)
     if live:
-        port, h, line, diffs = live
+        port, h, line, diffs = live[0], live[1], live[2], live[3]
         lines.append(GREEN + "● Running" + RESET + f"  {h.get('model', 'unknown')}  :{port}")
         if line:
             lines.append("  " + (YELLOW if diffs else CYAN) + line + RESET)
@@ -1774,7 +1781,8 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
         lines.append(CYAN + "  " + notice + RESET)
 
     lines.append("")
-    lines.append(DIM + f"Drafter:      {drafter_display(items, pos)}" + RESET)
+    for line in drafter_lines(items, pos, live):
+        lines.append(DIM + line + RESET)
     selected = items[pos] if 0 <= pos < len(items) else None
     if selected is not None and selected.kind == "profile" and selected.profile:
         for line in env_menu_lines(official_info(selected.profile)):
@@ -2718,7 +2726,6 @@ def env_menu_lines(info: dict) -> list[str]:
     return [_label("Tail skip:", tail["shown"]), _label("HC Q8:", hc["shown"])]
 
 
-
 def seed_profiles():
     """The verified profile is always there (copied from the read-only verified file when missing) and read-only; an empty
     folder also gets the other shipped profiles. An existing file is never replaced."""
@@ -3364,8 +3371,30 @@ def settings_page(path: Path):
                 return None
 
 
+def drafter_of_start(snap: dict, prof: dict | None) -> dict:
+    """What the engine that is up drafts with, from its OWN start line in the engine log (live_status.parse_start reads
+    that line of the server's log), with the pack named in the words of the settings menu.  Nothing of a profile is
+    asked here; only the value the engine's command line names, and who said it.
+
+    The dict's "shown" is the menu's line; the whole dict is kept for the tests and for a second opinion elsewhere."""
+    start = snap.get("start") or {}
+    argv, mode = start.get("argv"), start.get("drafter")
+    if argv is None:
+        return {"shown": "unknown: the engine log of this start holds no \"engine started:\" line",
+                "pack": None, "mode": mode, "source": "engine log"}
+    draft = _prof.flag_value(argv, "--draft-model")
+    if mode == "off" or not draft:
+        shown = "no drafter (its command line names no drafter file)"
+    elif mode == "dflash2":
+        shown = "dflash2 \u00b7 " + (_set.pack_name(prof, draft) if prof else Path(draft).name)
+    else:
+        shown = f"{mode or 'unknown'} (its command line names {Path(draft).name}, and the log says {mode or 'nothing'})"
+    return {"shown": shown, "pack": draft, "mode": mode, "source": "engine log"}
+
+
 class LiveStatus:
-    """The main menu's live line: polled in the background every `interval` seconds, so a slow answer never holds a key."""
+    """The main menu's live line: polled in the background every `interval` seconds, so a slow answer never holds a key.
+    The tuple is (port, health, the live line, the arg differences, the drafter of the engine that is up)."""
 
     def __init__(self, interval: float = 2.0):
         self.interval = interval
@@ -3397,7 +3426,7 @@ class LiveStatus:
                     self._logs[key] = _live.engine_log_of_server(port, folders)
                 engine_log = self._logs[key]
             snap = _live.snapshot(port, engine_log, prof, ROOT if prof else None)
-            return port, h, _live.status_line(snap), snap.get("diffs") or []
+            return (port, h, _live.status_line(snap), snap.get("diffs") or [], drafter_of_start(snap, prof))
         return None
 
     def _run(self):
