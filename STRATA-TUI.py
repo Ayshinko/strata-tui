@@ -1745,6 +1745,10 @@ def drafter_display(items: list[Item], pos: int) -> str:
     return "dflash2 \u00b7 " + _set.pack_name(prof, _set.get_flag(prof, "--draft-model"))
 
 
+def _label(label: str, text: str, width: int = 18) -> str:
+    """One line of the head of the menu: a label in one column, its answer after it."""
+    return "{0}{1}".format(label.ljust(width) + " ", text)
+
 def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count: int,
                 show_unsupported: bool, notice: str) -> bool:
     """Builds the menu and paints it when it differs from what is on screen (the live line refreshes it). True when painted."""
@@ -1771,7 +1775,11 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
 
     lines.append("")
     lines.append(DIM + f"Drafter:      {drafter_display(items, pos)}" + RESET)
-    lines.append(DIM + f"Model folder: {model_root}" + RESET)
+    selected = items[pos] if 0 <= pos < len(items) else None
+    if selected is not None and selected.kind == "profile" and selected.profile:
+        for line in env_menu_lines(official_info(selected.profile)):
+            lines.append(DIM + line + RESET)
+    lines.append(DIM + _label("Model folder:", str(model_root)) + RESET)
     lines.append("")
 
     if not items:
@@ -2673,6 +2681,7 @@ def _vram_backup(path: Path) -> str:
 import profiles as _prof            # noqa: E402
 import live_status as _live         # noqa: E402
 import update_check as _upd         # noqa: E402
+import official_env as _oenv        # noqa: E402  this checkout: what Strata's own environment would be, and yours over it
 
 PROFILES_DIR = _mcfg.profiles_dir()
 STATE_DIR = _mcfg.state_dir()
@@ -2681,6 +2690,33 @@ DEFAULT_PROFILES_DIR = TUI_DIR / "profiles-default"
 REFUSAL_WARNING = ("The vector's package describes it as a refusal-direction projection: with it on, the model declines far "
                    "fewer requests (a safety behaviour is removed) and its answers shift slightly. You are responsible for "
                    "what it writes. Strata measured 0.2-0.4% more time per token.")
+
+
+def official_info(prof: dict) -> dict:
+    """What environment a start of this model runs with, and who says every one of it: Strata's own answer for the model
+    (its run config's "env", plus the rules setup.py writes for that model, recomputed here from the installed files -
+    see official_env.py), with this profile's own "env" over it.  Read on every call, and writes nothing; the heavy
+    parts of the answer are kept while the files behind them are unchanged, which is what lets the menu ask it often."""
+    path, _cfg = _oenv.config_for(prof, ROOT)
+    family, model, _, _ = config_identity(path) if path else (None, None, None, None)
+    return _oenv.official_environment(prof, strata_root=ROOT, family=family, model=model,
+                                      hip=_oenv.engine_is_hip(ROOT))
+
+
+def run_config_for(prof: dict, engine_log: Path) -> dict:
+    """The run config a profile starts from, with the environment of a start inside it: Strata's own values for the
+    model, this profile's own values over them (profiles.run_config's official_env).  The profile file itself is never
+    touched by this: only the run config the TUI writes for the engine gets the official layer."""
+    return _prof.run_config(prof, strata_root=ROOT, components=COMPONENTS_DIR, log_path=engine_log,
+                            official_env=official_info(prof)["official"])
+
+
+def env_menu_lines(info: dict) -> list[str]:
+    """The main menu's two lines of the settings the switches in E are for: what a start runs with and who says so
+    (official_env's own words for the value in force)."""
+    tail, hc = info["tail_skip"], info["hc_q8"]
+    return [_label("Tail skip:", tail["shown"]), _label("HC Q8:", hc["shown"])]
+
 
 
 def seed_profiles():
@@ -2715,7 +2751,7 @@ def profile_item(path: Path, prof: dict | None, problem: str = "") -> Item:
         return Item(kind="profile", title=f"[profile] {pid}", status="BROKEN", path=run_path,
                     reason=f"{path.name}: {problem}", profile_path=path)
     try:
-        cfg = _prof.run_config(prof, strata_root=ROOT, components=COMPONENTS_DIR, log_path=engine_log)
+        cfg = run_config_for(prof, engine_log)
         missing = _prof.missing_files(prof, ROOT)
     except (_prof.ProfileError, OSError) as e:
         cfg, missing = None, [str(e)]
@@ -2790,7 +2826,7 @@ def start_profile(item: Item) -> None:
                  f":{port} is already serving {actual}; stop it first to start this profile", port)
         return
     try:
-        item.cfg = _prof.run_config(prof, strata_root=ROOT, components=COMPONENTS_DIR, log_path=Path(item.cfg["log"]))
+        item.cfg = run_config_for(prof, Path(item.cfg["log"]))
         write_run_config(item)
     except (OSError, _prof.ProfileError) as e:
         log_page("ERROR", f"run config not written: {e}", port)
@@ -2918,8 +2954,18 @@ def launch_command_lines(prof: dict, run_path: Path, width: int) -> list[str]:
     """What a start runs: the server (with its environment) and the engine command the server builds from the profile."""
     folder = _prof.active_engine_folder(COMPONENTS_DIR)
     exe = (folder / ("strata.exe" if os.name == "nt" else "strata")) if folder else Path("<engine not found>")
-    env = {"STRATA_NO_PRESET": "1", **(prof.get("env") or {})}
-    lines = [BOLD + "Environment" + RESET] + [f"  {k}={v}" for k, v in env.items()]
+    info = official_info(prof)
+    env = {"STRATA_NO_PRESET": "1", **info["final"]}
+    lines = [BOLD + "Environment" + RESET] + [
+        f"  {k}={v}" + (f"{DIM}   (official: the run config Strata made for this model, plus setup's rules for it)"
+                        if info["source"].get(k) == "official" and k != "STRATA_NO_PRESET" else
+                        f"{DIM}   (your profile){RESET}" if info["source"].get(k) == "profile" else "")
+        for k, v in env.items()]
+    if info["retired"]:
+        lines.append(DIM + "  retired settings in your profile, the engine does not read them: " +
+                     ", ".join(sorted(info["retired"])) + " (E shows them)" + RESET)
+    if not info["config"]:
+        lines.append(DIM + "  no Strata run config of this model was found: the official layer has nothing to add" + RESET)
     lines += [BOLD + "Server" + RESET,
               f"  {normal_python()} {ROOT / 'serve' / 'server.py'} --engine strata --config {run_path} --port {prof['port']}"]
     on = [k for k, v in (prof.get("server") or {}).items() if v is True]
@@ -3175,7 +3221,7 @@ def settings_page(path: Path):
     pos, notice, error = 0, "", ""
     while True:
         width = max(70, min(170, shutil.get_terminal_size((120, 40)).columns - 2))
-        items = _set.with_dynamic(_set.visible(prof), prof)
+        items = _set.env_items(official_info(prof)) + _set.with_dynamic(_set.visible(prof), prof)
         pos = max(0, min(pos, len(items) - 1))
         dirty = not _set.same(prof, saved)
         head = [BOLD + "SETTINGS  " + prof["name"] + RESET + (YELLOW + "   * unsaved changes" + RESET if dirty else ""),
