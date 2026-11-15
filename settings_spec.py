@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -118,6 +118,7 @@ class Item:
     locked: str = ""                # why it cannot be changed here
     when: Callable[[dict], bool] = field(default=lambda p: True)    # shown only in this state
     restore: Callable[[dict, dict], None] | None = None             # put the verified value back (default: put(get(verified)))
+    dynamic: bool = False           # the presets come from files of this profile: filled by with_dynamic() when the menu opens
 
 
 def _flag_item(key, group, flag, desc, *, choices=(), free=False, hint="", check=None, when=lambda p: True, unset="(not set)"):
@@ -269,6 +270,106 @@ def set_drafting(p: dict, mode: str, v: dict | None = None) -> None:
     p["drafting"] = mode
 
 
+# --- the DFlash2 drafter's pack: the drafter files of the model's own folder
+
+def dflash2_dir(prof: dict) -> Path | None:
+    """Where this profile's DFlash2 files are: the model data folder's drafter folder (strata_control/drafting.py FOLDER,
+    next to ``mtp``), said by Strata when it is on the path and by the pack path itself when it is not
+    (``<data>/packs/<tag>`` -> ``<data>/dflash2``). None when the profile names no pack or the folder is not on this PC."""
+    pack = (prof.get("model") or {}).get("pack")
+    if not pack:
+        return None
+    folder, data = "dflash2", None
+    try:
+        from strata_control import drafting as D
+        folder, data = D.FOLDER, D.data_dir_of(["--pack", str(pack)])
+    except Exception:  # noqa: BLE001 - another Strata: the same answer from the pack path itself
+        pass
+    if data is None:
+        parents = Path(str(pack)).parents
+        data = parents[1] if len(parents) >= 2 else None
+    folder = Path(data) / folder if data else None
+    return folder if folder and folder.is_dir() else None
+
+
+def dflash2_packs(prof: dict) -> list[Path]:
+    """The drafter files to choose from (``*.pack`` of that folder): Strata's tuned pack first, then its stock one, then the
+    other files by name; [] when the folder is not here. The order says which preset word is [a], [b]... in the menu."""
+    folder = dflash2_dir(prof)
+    try:
+        paths = sorted(folder.glob("*.pack")) if folder else []
+    except OSError:
+        return []
+    return sorted(paths, key=lambda p: ({"tuned (strata1)": 0, "stock (selq4)": 1}.get(pack_name(prof, str(p)), 2), str(p)))
+
+
+def pack_name(prof: dict, value: Any) -> str:
+    """Strata's short words for a drafter file: its tuned pack and its stock one are told apart by their own names
+    (drafting.py TUNED_NAME / CONVERTED_NAME, and the tuned one carries ".strata1." in every name Strata ships); any other
+    file is shown by its own name, so a pack Strata knows nothing about can still be picked by its file name."""
+    if not value:
+        return "(not set)"
+    name = Path(str(value)).name
+    tuned, stock = "", ""
+    try:
+        from strata_control import drafting as D
+        tuned, stock = D.TUNED_NAME, D.CONVERTED_NAME
+    except Exception:  # noqa: BLE001 - no Strata on the path: only the names on disk
+        pass
+    if name == tuned or ".strata1." in name:
+        return "tuned (strata1)"
+    if name == stock or (name.endswith(".q4_0-selq4.pack") and ".strata1." not in name):
+        return "stock (selq4)"
+    return name[:-len(".pack")] if name.endswith(".pack") else name
+
+
+def pack_choices(prof: dict) -> tuple:
+    """The presets of the drafter pack: one word per drafter file of this profile's folder. Two files that would be shown
+    by the same word keep their file names, so a choice can never be ambiguous."""
+    paths = dflash2_packs(prof)
+    words = [pack_name(prof, str(p)) for p in paths]
+    if len(set(words)) != len(words):
+        words = [p.name for p in paths]
+    return tuple(words)
+
+
+def pack_by_word(prof: dict) -> dict:
+    """The drafter files by every word that picks one (their preset word, their file name, their name without .pack),
+    all readable without case (the menu's input does not care about it)."""
+    out: dict[str, Path] = {}
+    for word, path in zip(pack_choices(prof), dflash2_packs(prof)):
+        for key in (word, path.name, path.name[:-len(".pack")] if path.name.endswith(".pack") else path.name):
+            out.setdefault(key.lower(), path)
+    return out
+
+
+def set_pack(prof: dict, text: str) -> None:
+    """Picks the DFlash2 drafter file: the menu's word for it, its file name, or a path. Only "--draft-model" changes;
+    every other option of the profile stays as it is (strata_control/drafting.py apply: an explicit --draft-model in the
+    run config's user_args is taken over Strata's own choice, and Strata refuses to start when that file is not there)."""
+    t = str(text).strip().strip('"')
+    if not t:
+        raise Invalid("the drafter pack: pick one of the words shown, or name a file")
+    found = pack_by_word(prof)
+    hit = found.get(t.lower())
+    if hit is None and (Path(t).is_absolute() or "\\" in t or "/" in t or t.lower().endswith(".pack")):
+        path = Path(t)
+        if not path.is_file():
+            raise Invalid(f"no drafter file there: {path}")
+        hit = path
+    if hit is None:
+        near = sorted(k for k in found if t.lower() in k)
+        if len(near) == 1:
+            hit = found[near[0]]
+        elif near:
+            raise Invalid(f"'{text}' names several drafter files: " + ", ".join(near) + " (say which one)")
+    if hit is None:
+        raise Invalid(f"no drafter pack named '{text}'. pick " + (", ".join(pack_choices(prof)) or "a file in " + str(dflash2_dir(prof) or "the drafter folder") + ", or a path"))
+    if not Path(hit).is_file():
+        raise Invalid(f"Strata will not start without the drafter file: {hit}")
+    set_flag(prof, "--draft-model", str(hit))
+
+
 # --- vision
 
 def vision_mode(p: dict) -> str:
@@ -349,6 +450,17 @@ def set_df2_gate(p: dict, text: str) -> None:
         env["STRATA_DF2_GATE"] = "1"
     else:
         env.pop("STRATA_DF2_GATE", None)
+
+
+def set_server_option(p: dict, key: str, text: str) -> None:
+    """A server option (profiles.SERVER_OPTIONS): on stores true, off removes it so Strata's default (off) applies."""
+    server = p.setdefault("server", {})
+    if _onoff(text, key):
+        server[key] = True
+    else:
+        server.pop(key, None)
+    if not server:
+        p.pop("server")
 
 
 def tuned_pack_status(p: dict) -> str:
@@ -486,8 +598,12 @@ ITEMS: list[Item] = [
          lambda p: tuned_pack_status(p), when=lambda p: drafting_of(p) in ("dflash2", "auto"),
          locked="Shown only: Strata chooses the tuned pack itself (drafting.py SET_DEFAULTS / CLASS_DEFAULTS)."),
     Item("draft_model", "3 Drafting", "--draft-model",
-         "The DFlash2 drafter file.", lambda p: get_flag(p, "--draft-model") or "(not set)", when=_is("dflash2"),
-         locked="With dflash2, Strata picks the drafter pack from the data folder itself (drafting.py pack_path) and replaces any value set here; the live line checks the pack really used after the start."),
+         "The DFlash2 drafter file: the drafter files of this model's folder (strata_control/drafting.py FOLDER, next to mtp), by their short name. "
+         "An explicit file here is the drafter the engine starts with (drafting.py apply takes the --draft-model of the run config over its own choice), so the "
+         "tuned pack runs only when it is picked here; nothing else of the profile changes.",
+         lambda p: pack_name(p, get_flag(p, "--draft-model")), set_pack,
+         choices=(), free=True, hint="a word above, or a path", dynamic=True, when=_is("dflash2"),
+         restore=lambda p, v: set_flag(p, "--draft-model", get_flag(v, "--draft-model"))),
     _flag_item("mtp_draft_vocab", "3 Drafting", "--mtp-draft-vocab",
                "The token subset file of the draft head (DFlash2 needs it).", free=True, hint="an existing file",
                check=_check_file("--mtp-draft-vocab"), when=_is("dflash2")),
@@ -539,6 +655,13 @@ ITEMS: list[Item] = [
          lambda p: "{} {}".format(*_refusal(p)["layers"]), set_refusal_layers, free=True, hint=f"first last, 1-{REFUSAL_LAST_LAYER}",
          restore=lambda p, v: set_refusal_layers(p, "{} {}".format(*_refusal(v)["layers"]))),
     # 6 other
+    Item("reasoning_close_retry", "6 Other", "reasoning_close_retry",
+         "When a reply ends inside its thinking with no answer and no tool call, Strata closes the thinking once and lets the model "
+         "answer, instead of sending an empty reply that makes an agent stop (Strata #1053; off by default). It only acts on such a "
+         "reply; the answer then follows a thought that was cut off. Written to the run config, not to the engine command.",
+         lambda p: "on" if (p.get("server") or {}).get("reasoning_close_retry") is True else "off",
+         lambda p, t: set_server_option(p, "reasoning_close_retry", t), choices=("off", "on"),
+         restore=_copy_key(("server", "reasoning_close_retry"))),
     Item("port", "6 Other", "port", "The API port. After a change, clients (and STRATA_API in manager.env) must use the new port.",
          lambda p: str(p["port"]), set_port, choices=("8080",), free=True, hint="1024-65535",
          restore=lambda p, v: set_port(p, str(v["port"]))),
@@ -547,6 +670,12 @@ ITEMS: list[Item] = [
 
 def visible(prof: dict) -> list[Item]:
     return [i for i in ITEMS if i.when(prof)]
+
+
+def with_dynamic(items: list[Item], prof: dict) -> list[Item]:
+    """The menu's items with the presets of the dynamic ones filled from this profile's files (the drafter pack's files on
+    this PC). A copy of the item: the shared ITEMS keep their own presets, so a second profile cannot leak its files here."""
+    return [replace(i, choices=pack_choices(prof)) if i.dynamic else i for i in items]
 
 
 def differs(item: Item, prof: dict, v: dict) -> bool:
@@ -603,7 +732,7 @@ TITLES = {
     "draft_conf": "DFlash2 confidence", "draft_fallback": "Fallback drafter", "spec_min_p": "MTP confidence",
     "vram_reserve": "VRAM reserve", "expert_cache": "Experts in VRAM", "route_prior": "Prefer cached experts", "route_tail_skip": "Skip missed tail experts",
     "refusal": "Refusal vector", "refusal_vector": "Vector file", "refusal_scale": "Strength", "refusal_layers": "Layers",
-    "port": "API port",
+    "reasoning_close_retry": "Close unfinished thinking", "port": "API port",
 }
 
 

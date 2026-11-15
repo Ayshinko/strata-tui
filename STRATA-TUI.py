@@ -339,6 +339,54 @@ def arg_value(args: list, key: str) -> str | None:
 #   - the engine:       the --mtp draft runtime (dense.txt, dense.bin, experts.bin)
 # Only file existence is tested - never the tens-of-GB payloads.
 
+def tree_stamp(folder: Path) -> tuple:
+    """Every file under `folder` with its size and modified time: equal stamps mean nothing was added, removed or changed."""
+    files = []
+    try:
+        for dirpath, _dirs, names in os.walk(folder):
+            for name in names:
+                p = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                files.append((os.path.relpath(p, folder), st.st_size, st.st_mtime_ns))
+    except OSError:
+        pass
+    return (str(folder), tuple(sorted(files)))
+
+
+# Strata's engine check hashes the engine of every installed version (about 1.4 GB for five versions) and the gguf
+# header reader parses a million vocabulary strings: done on every menu refresh this took over two seconds. The results
+# are kept while the files they read are unchanged (same names, sizes and modified times).
+_ENGINE_CHECKS: dict[tuple, tuple[str | None, str | None]] = {}
+_HEADER_CHECKS: dict[tuple, tuple] = {}         # (folder, family, model) -> (folder stamp, HeaderCheck)
+
+
+def engine_check(exe: str, cfg: dict) -> tuple[str | None, str | None]:
+    """(engine path, None) or (None, the problem) for a `component:` engine reference, cached while the component folder is unchanged."""
+    try:
+        from strata_control import engine_component
+    except Exception as exc:
+        return None, str(exc)
+    try:
+        stamp = tree_stamp(engine_component.engine_dir())       # the folder Strata's engine scan reads
+    except Exception:
+        stamp = None
+    key = (exe, cfg.get("backend"), stamp)
+    if stamp is not None and key in _ENGINE_CHECKS:
+        return _ENGINE_CHECKS[key]
+    try:
+        result = (engine_component.expand(exe, cfg, full=False), None)
+    except Exception as exc:
+        result = (None, str(exc))
+    if stamp is not None:
+        for old in [k for k in _ENGINE_CHECKS if k[2] != stamp]:
+            del _ENGINE_CHECKS[old]               # only the current folder state is worth keeping
+        _ENGINE_CHECKS[key] = result
+    return result
+
+
 def config_ready(cfg: dict, config_path: Path | None = None) -> tuple[bool, list[str]]:
     if cfg.get("arch") in {d.get("arch") for d in official_families().values() if d.get("arch")}:
         if config_path is None:
@@ -375,13 +423,11 @@ def config_ready(cfg: dict, config_path: Path | None = None) -> tuple[bool, list
     if not exe:
         problems.append("the config has no \"exe\"")
     elif str(exe).startswith("component:"):
-        try:
-            from strata_control import engine_component
-            resolved = engine_component.expand(exe, cfg, full=False)
-            if not Path(resolved).is_file():
-                problems.append(f"the engine is missing: {resolved}")
-        except Exception as exc:
-            problems.append(f"Official engine component check: {exc}")
+        resolved, error = engine_check(str(exe), cfg)
+        if error:
+            problems.append(f"Official engine component check: {error}")
+        elif not Path(resolved).is_file():
+            problems.append(f"the engine is missing: {resolved}")
     elif not Path(exe).is_file():
         problems.append(f"the engine is missing: {exe}")
 
@@ -572,6 +618,18 @@ def validate_own_headers(folder: Path, family: str, model: str) -> HeaderCheck:
                            _metadata_int(md, arch + ".expert_used_count"), tensors, dict(summary))
     except (Exception, SystemExit) as exc:
         return HeaderCheck(False, model, arch, None, None, 0, {}, str(exc))
+
+
+def cached_header_check(folder: Path, family: str, filename_model: str | None) -> HeaderCheck:
+    """validate_gguf_headers, read again only when a file in the model folder changed."""
+    stamp = tree_stamp(folder)
+    key = (str(folder), family, filename_model)
+    hit = _HEADER_CHECKS.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    check = validate_gguf_headers(folder, family, filename_model)
+    _HEADER_CHECKS[key] = (stamp, check)
+    return check
 
 
 def validate_gguf_headers(folder: Path, family: str, filename_model: str | None) -> HeaderCheck:
@@ -974,7 +1032,7 @@ def gguf_items(root: Path, covered_keys: set[tuple]) -> tuple[list[Item], list[I
                 ))
                 continue
 
-            check = validate_gguf_headers(folder, family, filename_model)
+            check = cached_header_check(folder, family, filename_model)
             if not check.ok:
                 unsupported.append(Item(
                     "gguf", first.name, "UNSUPPORTED", folder,
@@ -1663,6 +1721,30 @@ def status_color(status: str) -> str:
 _LAST_MENU: str | None = None
 
 
+def drafter_display(items: list[Item], pos: int) -> str:
+    """The main menu's one drafter line: the drafter of the selected [profile] row (the running one, or the first profile in
+    the list when a row of another kind is selected), said in the words the settings menu shows (pack_name)."""
+    prof = None
+    cur = items[pos] if 0 <= pos < len(items) else None
+    if cur is not None and cur.kind == "profile" and cur.profile:
+        prof = cur.profile
+    if prof is None:
+        rt = runtime_load() or {}
+        if rt.get("profile"):
+            try:
+                prof = _prof.load(Path(rt["profile"]))
+            except (OSError, ValueError):
+                prof = None
+    if prof is None:
+        prof = next((x.profile for x in items if x.kind == "profile" and x.profile), None)
+    if not prof:
+        return "unknown (no profile in the list)"
+    mode = prof.get("drafting", "auto")
+    if mode != "dflash2":
+        return mode + " (Strata's own drafter options apply at every start)"
+    return "dflash2 \u00b7 " + _set.pack_name(prof, _set.get_flag(prof, "--draft-model"))
+
+
 def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count: int,
                 show_unsupported: bool, notice: str) -> bool:
     """Builds the menu and paints it when it differs from what is on screen (the live line refreshes it). True when painted."""
@@ -1688,6 +1770,7 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
         lines.append(CYAN + "  " + notice + RESET)
 
     lines.append("")
+    lines.append(DIM + f"Drafter:      {drafter_display(items, pos)}" + RESET)
     lines.append(DIM + f"Model folder: {model_root}" + RESET)
     lines.append("")
 
@@ -1724,7 +1807,7 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
         lines.append(DIM + f"  {unsupported_count} non-launchable item(s) {state} · press U to toggle" + RESET)
 
     lines.append("")
-    lines.append("↑/↓ Select   Enter Profile/Start/Prepare   E Settings   Del Delete profile   R Refresh   X Stop   C Chat   M Monitor   B Benchmark   F Folder   U Unsupported   Q Quit")
+    lines.append("↑/↓ Select   Enter Profile/Start/Prepare   E Settings   N Rename profile   Del Delete profile   R Refresh   X Stop   C Chat   M Monitor   B Benchmark   F Folder   U Unsupported   Q Quit")
     frame = "\n".join(lines) + "\n"
     if frame == _LAST_MENU and not CLEAR_NEXT:
         return False
@@ -2838,8 +2921,11 @@ def launch_command_lines(prof: dict, run_path: Path, width: int) -> list[str]:
     env = {"STRATA_NO_PRESET": "1", **(prof.get("env") or {})}
     lines = [BOLD + "Environment" + RESET] + [f"  {k}={v}" for k, v in env.items()]
     lines += [BOLD + "Server" + RESET,
-              f"  {normal_python()} {ROOT / 'serve' / 'server.py'} --engine strata --config {run_path} --port {prof['port']}",
-              BOLD + "Engine (started by the server)" + RESET, f"  {exe} --serve"]
+              f"  {normal_python()} {ROOT / 'serve' / 'server.py'} --engine strata --config {run_path} --port {prof['port']}"]
+    on = [k for k, v in (prof.get("server") or {}).items() if v is True]
+    if on:
+        lines.append("  run config: " + ", ".join(f'"{k}": true' for k in on))
+    lines += [BOLD + "Engine (started by the server)" + RESET, f"  {exe} --serve"]
     lines += ["    " + x for x in _wrap_argv(_prof.engine_argv(prof, ROOT), width - 6)]
     if (prof.get("vision") or {}).get("mode", "off") != "off":
         v = prof["vision"]
@@ -2887,6 +2973,31 @@ def delete_profile(item: Item | None) -> str:
         return f"not deleted: {e}"
     append_log(f"Profile {path} moved to {dest}")
     return f"moved to {dest}"
+
+
+def rename_profile(item: Item | None) -> str:
+    """N on a profile row: asks for a new shown name and saves it in the profile ("name"). The file name, and so the
+    run config, the log and a running model, are not touched. Returns the notice."""
+    if item is None or item.kind != "profile" or item.profile_path is None:
+        return "N renames a profile: select a [profile] row first"
+    path = item.profile_path
+    if _prof.is_protected(path):
+        return f"{path.name} holds the verified settings and cannot be renamed"
+    if item.profile is None:
+        return f"{path.name} cannot be read, so it cannot be renamed: {item.reason}"
+    old = item.profile.get("name", path.stem)
+    sys.stdout.write("\n")
+    typed = deepseek_input(f"New name for \"{old}\" (Enter empty or Esc cancels): ", max_len=120)
+    request_clear()
+    new = (typed or "").strip()
+    if not new or new == old:
+        return "name not changed"
+    try:
+        _prof.rename(path, new)
+    except (_prof.ProfileError, OSError, ValueError) as e:
+        return f"not renamed: {e}"
+    append_log(f"Profile {path} renamed: {old!r} -> {new!r}")
+    return f"renamed \"{old}\" to \"{new}\" ({path.name}; the old file is kept as .json.bak)"
 
 
 # ---------------------------------------------------------------------------
@@ -3064,7 +3175,7 @@ def settings_page(path: Path):
     pos, notice, error = 0, "", ""
     while True:
         width = max(70, min(170, shutil.get_terminal_size((120, 40)).columns - 2))
-        items = _set.visible(prof)
+        items = _set.with_dynamic(_set.visible(prof), prof)
         pos = max(0, min(pos, len(items) - 1))
         dirty = not _set.same(prof, saved)
         head = [BOLD + "SETTINGS  " + prof["name"] + RESET + (YELLOW + "   * unsaved changes" + RESET if dirty else ""),
@@ -3336,6 +3447,10 @@ def main():
         elif key == "del":
             cur = items[pos] if items else None
             notice = delete_profile(cur)
+            items, unsupported_count = all_items(model_root, show_unsupported)
+        elif key == "n":
+            cur = items[pos] if items else None
+            notice = rename_profile(cur)
             items, unsupported_count = all_items(model_root, show_unsupported)
         elif key == "x":
             request_clear()

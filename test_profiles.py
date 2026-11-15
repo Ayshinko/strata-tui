@@ -131,6 +131,30 @@ class Protection(unittest.TestCase):
                 P.save_as(Path(d) / "x", "qwen3.8-iq3s-dflash2", default_profile())
             self.assertEqual(path.read_bytes(), DEFAULT.read_bytes())
 
+    def test_rename_changes_only_the_shown_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = P.save_as(Path(d), "mine", default_profile())
+            before = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(P.rename(path, "  Long chat 长对话  "), "Long chat 长对话")
+            after = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(after.pop("name"), "Long chat 长对话")
+            before.pop("name")
+            self.assertEqual(after, before)                       # every other field as it was
+            self.assertEqual([p.name for p in Path(d).glob("*.json")], ["mine.json"])   # the file name stays
+            self.assertTrue(path.with_suffix(".json.bak").is_file())
+            for bad in ("", "   ", "x" * 121):
+                with self.assertRaises(P.ProfileError):
+                    P.rename(path, bad)
+            self.assertEqual(P.load(path)["name"], "Long chat 长对话")
+
+    def test_verified_profile_cannot_be_renamed(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "qwen3.8-iq3s-dflash2.json"
+            path.write_bytes(DEFAULT.read_bytes())
+            with self.assertRaises(P.ProfileError):
+                P.rename(path, "other")
+            self.assertEqual(path.read_bytes(), DEFAULT.read_bytes())
+
     def test_soft_delete_moves_the_file_and_its_backup(self):
         with tempfile.TemporaryDirectory() as d:
             path = P.save_as(Path(d), "long-chat", default_profile())

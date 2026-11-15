@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import tempfile
@@ -83,9 +84,81 @@ class Validation(unittest.TestCase):
 
     def test_locked_items(self):
         v = S.verified()
-        for key in ("draft_model", "draft_fallback"):
+        for key in ("draft_fallback",):
             with self.assertRaises(S.Invalid):
                 S.apply(item(key), v, "x")
+
+
+class DrafterPack(unittest.TestCase):
+    """The drafter pack of the settings menu: the drafter files of the model's folder, by their word. Only --draft-model moves."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "dflash2").mkdir()
+        for name in ("qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack", "qwen3.8-flash-next-dflash2.q4_0-selq4.pack",
+                     "qwen3.8-flash-next-dflash2.q4_0.pack"):
+            (root / "dflash2" / name).write_bytes(b"pack")
+        prof = copy.deepcopy(S.verified())
+        prof["model"]["pack"] = str(root / "packs" / "iq3_s")
+        (root / "packs" / "iq3_s").mkdir(parents=True)
+        prof["model"]["tokenizer"] = str(root / "packs" / "iq3_s" / "tokenizer")
+        self.prof, self.root = prof, root
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def pick(self, word):
+        return S.apply(item("draft_model"), self.prof, word)
+
+    def test_the_folder_is_found_from_the_pack_of_the_model(self):
+        self.assertEqual(S.dflash2_dir(self.prof), self.root / "dflash2")
+
+    def test_the_words_are_the_files_of_the_folder(self):
+        self.assertEqual(S.pack_choices(self.prof), ("tuned (strata1)", "stock (selq4)", "qwen3.8-flash-next-dflash2.q4_0"))
+
+    def test_picking_the_tuned_pack_names_that_file(self):
+        got = self.pick("tuned (strata1)")
+        self.assertEqual(S.get_flag(got, "--draft-model"), str(self.root / "dflash2" / "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack"))
+        self.assertEqual(item("draft_model").get(got), "tuned (strata1)")
+
+    def test_nothing_but_draft_model_changes(self):
+        for word in ("tuned (strata1)", "stock (selq4)"):
+            got = self.pick(word)
+            same = {k: v for k, v in got.items() if k != "args"}
+            was = {k: v for k, v in self.prof.items() if k != "args"}
+            self.assertEqual((same, S.get_flag(got, "--draft-model") is not None), (was, True))
+            self.assertEqual(P.without(P.without(got["args"], ["--draft-model"]), ["--draft-model"]),
+                             P.without(P.without(self.prof["args"], ["--draft-model"]), ["--draft-model"]))
+
+    def test_the_stock_pack_of_the_verified_settings_is_named_the_same(self):
+        v = S.verified()
+        self.assertEqual(item("draft_model").get(v), "stock (selq4)")
+        self.assertNotIn("draft_model", S.changed_items(v, v))
+
+    def test_a_file_name_and_a_path_also_work(self):
+        self.assertEqual(S.get_flag(self.pick("qwen3.8-flash-next-dflash2.q4_0"), "--draft-model"),
+                         str(self.root / "dflash2" / "qwen3.8-flash-next-dflash2.q4_0.pack"))
+        other = self.root / "elsewhere.pack"
+        other.write_bytes(b"pack")
+        self.assertEqual(S.get_flag(self.pick(str(other)), "--draft-model"), str(other))
+
+    def test_a_word_that_names_no_file_is_refused(self):
+        for word in ("", "not-a-pack", str(self.root / "gone.pack")):
+            with self.assertRaises(S.Invalid):
+                self.pick(word)
+
+    def test_a_pack_that_is_not_there_is_refused(self):
+        (self.root / "dflash2" / "qwen3.8-flash-next-dflash2.q4_0.pack").unlink()
+        with self.assertRaises(S.Invalid):
+            self.pick("q4_0")
+
+    def test_the_menu_lists_the_files_of_this_profile_only(self):
+        shown = S.with_dynamic(S.visible(self.prof), self.prof)
+        packs = next(i for i in shown if i.key == "draft_model")
+        self.assertEqual(len(packs.choices), 3)
+        static = next(i for i in S.ITEMS if i.key == "draft_model")
+        self.assertEqual(static.choices, ())
 
 
 class KvGrow(unittest.TestCase):

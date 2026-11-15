@@ -132,6 +132,7 @@ class OfficialFamilies(unittest.TestCase):
         self.assertTrue(ready, problems)
         resolve.assert_called_once_with('component:strata-engine', cfg, full=False)
         self.assertEqual(cfg, original)
+        tui._ENGINE_CHECKS.clear()           # the menu keeps a result while the component folder is unchanged
         with patch.object(ec, 'expand', side_effect=ec.EngineMissing('missing component', self.tmp)):
             ready, problems = tui.config_ready(cfg)
         self.assertFalse(ready)

@@ -49,6 +49,12 @@ BUILTIN_VECTOR = Path("data") / "experimental-speed-projection" / "Qwen3.8-Flash
 REFUSAL_DEFAULT = {"enabled": False, "vector": "builtin", "scale": 1.0, "layers": [4, 44], "mode": "project",
                    "dir": "per-layer", "per_request_default": True}
 
+#: Server options a profile may set ("server" in the profile): Strata's serve/server.py reads them from the run config,
+#: not from the engine command. Each is on/off; a missing key leaves Strata's default.
+#:   reasoning_close_retry (#1053, off by default): a reply that ends inside its thinking with no answer and no tool call
+#:   is continued once with the thinking closed, instead of reaching the client as an empty answer.
+SERVER_OPTIONS = ("reasoning_close_retry",)
+
 #: Engine options that take more than one value (Strata's strata_control/user_args.py MULTI_VALUE_FLAGS).
 MULTI_VALUE = {"--control-vector-layer-range": 2}
 CVEC_FLAGS = ("--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir")
@@ -184,6 +190,24 @@ def save(path: Path, profile: dict) -> None:
     tmp.replace(path)
 
 
+def rename(path: Path, new_name: str) -> str:
+    """Changes the shown name ("name") of a profile; the file name (the profile's id) and every other field stay.
+    The old file is kept as <name>.json.bak. A protected profile is refused. Returns the new name."""
+    path = Path(path)
+    new_name = (new_name or "").strip()
+    if not new_name:
+        raise ProfileError("a profile name cannot be empty")
+    if len(new_name) > 120:
+        raise ProfileError("a profile name may be up to 120 characters")
+    if is_protected(path):
+        raise ProfileError(f"{path.name} holds the verified settings and is read-only: it cannot be renamed")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))     # the file as written: load() would add defaults to it
+    validate(data)
+    data["name"] = new_name
+    save(path, data)
+    return new_name
+
+
 def save_as(folder: Path, new_id: str, profile: dict) -> Path:
     if not _ID.match(new_id or ""):
         raise ProfileError("a profile name may use letters, digits, '.', '_' and '-' (up to 64)")
@@ -231,6 +255,14 @@ def validate(p: Any) -> None:
         raise ProfileError('"vision" needs "mmproj" when it is on')
     if ("--vision" in args) != (vision.get("mode", "off") != "off"):
         raise ProfileError('"--vision" in "args" and "vision.mode" disagree')
+    server = p.get("server", {})
+    if not isinstance(server, dict):
+        raise ProfileError('"server" must be an object')
+    unknown = [k for k in server if k not in SERVER_OPTIONS]
+    if unknown:
+        raise ProfileError(f'"server" has unknown option(s) {", ".join(unknown)} (known: {", ".join(SERVER_OPTIONS)})')
+    if not all(isinstance(v, bool) for v in server.values()):
+        raise ProfileError('"server" options are true or false')
     validate_refusal({**REFUSAL_DEFAULT, **(p.get("refusal") or {})})
 
 
@@ -347,6 +379,9 @@ def run_config(profile: dict, *, strata_root: Path, components: Path, log_path: 
     refusal = {**REFUSAL_DEFAULT, **(profile.get("refusal") or {})}
     if refusal["enabled"] and not refusal["per_request_default"]:
         cfg["sampling"] = {"experimental_speed_projection": False}
+    for key, on in (profile.get("server") or {}).items():
+        if on:
+            cfg[key] = True                          # server.py: cfg.get(key) is True turns it on; absent = off
     return cfg
 
 
