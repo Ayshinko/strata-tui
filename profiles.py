@@ -349,8 +349,13 @@ def kept_by_profile(profile: dict, argv: list[str]) -> list[str]:
     return list(argv)
 
 
-def run_config(profile: dict, *, strata_root: Path, components: Path, log_path: Path) -> dict:
-    """Strata's run config for this profile (written by the TUI to its own state folder)."""
+def run_config(profile: dict, *, strata_root: Path, components: Path, log_path: Path,
+               official_env: dict | None = None) -> dict:
+    """Strata's run config for this profile (written by the TUI to its own state folder).
+
+    ``official_env`` is the environment Strata itself would have given the engine (official_env.official_environment);
+    the profile's own "env" is applied over it and wins key for key, which is what "your settings win" means here: the
+    TUI starts the engine with STRATA_NO_PRESET=1, so nothing else merges into this dict afterwards (see server.py)."""
     validate(profile)
     argv = engine_argv(profile, strata_root)
     cfg: dict[str, Any] = {
@@ -367,7 +372,7 @@ def run_config(profile: dict, *, strata_root: Path, components: Path, log_path: 
         "host": "127.0.0.1",
         "gpu": 0,
         "gpus_asked": True,
-        "env": dict(profile.get("env") or {}),
+        "env": {**(official_env or {}), **{str(k): str(v) for k, v in (profile.get("env") or {}).items()}},
     }
     vision = profile.get("vision") or {"mode": "off"}
     if vision.get("mode", "off") != "off":
