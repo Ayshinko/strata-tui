@@ -678,6 +678,133 @@ def with_dynamic(items: list[Item], prof: dict) -> list[Item]:
     return [replace(i, choices=pack_choices(prof)) if i.dynamic else i for i in items]
 
 
+# ---------------------------------------------------------------- the environment a start runs with (official_env.py)
+#
+# The rows of the group "0 Official env" of the settings menu, built for one profile from the answer of
+# official_env.official_environment() (STRATA-TUI.py's official_info()): what the engine's environment would be when
+# Strata starts the model itself, plus which of your values replace what. Nothing here reads a file: the answer comes in
+# `info`, and nothing is written by these rows beyond the profile's own "env".
+
+ENV_GROUP = "0 Official env"
+TAIL_SKIP = "STRATA_ROUTE_TAIL_SKIP"
+HC_Q8 = "STRATA_HC_Q8"
+
+#: what a three-way switch may be set to; "follow official" writes nothing in the profile
+ENV_FOLLOW = "follow official"
+ENV_VALUES = ("on", "off", ENV_FOLLOW)
+
+
+def _env_state(var: str, value: str) -> str:
+    """The engine's answer to one value of these variables, in its words (a rank for tail skip, a flag for Q8_0)."""
+    if var == TAIL_SKIP:
+        rank = str(value).strip()
+        return "off" if rank in ("0", "") else f"on (rank {rank})"
+    return "on" if str(value).strip().startswith("1") else "off"
+
+
+def _env_switch_put(var: str, on_value: str, off_value: str):
+    def put(p: dict, text: str) -> None:
+        t = str(text).strip().lower()
+        env = p.setdefault("env", {})
+        if t == ENV_FOLLOW:
+            env.pop(var, None)                     # the official layer, and the engine itself, decide this one
+        elif t in ("on", "1", "true", "yes"):
+            env[var] = on_value
+        elif t in ("off", "0", "false", "no"):
+            env[var] = off_value
+        else:
+            raise Invalid(f"{var}: on, off or {ENV_FOLLOW}")
+    return put
+
+
+def _env_switch(key: str, var: str, label: str, desc: str, on_value: str, off_value: str) -> Item:
+    """A three-way switch of one environment variable: on, off, or leave the decision to Strata (and to the engine).
+
+    Nothing that these rows show is a guess: "follow official" is the answer for a profile that names no value of its
+    own, which is exactly what the official layer and the engine decide for them (see the shown rows below, and the
+    main menu's lines for the value in force and who says so)."""
+    def get(p: dict) -> str:
+        own = (p.get("env") or {}).get(var)
+        return _env_state(var, own) if own is not None else ENV_FOLLOW
+
+    def restore(p: dict, v: dict) -> None:
+        own = (v.get("env") or {}).get(var)
+        env = p.setdefault("env", {})
+        env.pop(var, None) if own is None else env.update({var: own})
+
+    return Item(key, ENV_GROUP, label, desc, get, _env_switch_put(var, on_value, off_value), ENV_VALUES,
+                restore=restore)
+
+
+def tail_skip_switch() -> Item:
+    """STRATA_ROUTE_TAIL_SKIP as a switch: the engine reads it as a rank, so "on" writes the engine's own rank 7."""
+    return _env_switch("tail_skip_official", TAIL_SKIP, "Skip missed tail experts",
+                       "Strata's answer for this model as a switch instead of a rank: on writes rank 7 (the rank the "
+                       "engine takes when nothing is said), off writes 0, and " + ENV_FOLLOW + " writes nothing at all "
+                       "here, so the value Strata made this model for keeps force. The shown row of this variable says "
+                       "which value a start runs with and who says so; a rank of your own is 4 VRAM & experts above.",
+                       "7", "0")
+
+
+def hc_q8_switch() -> Item:
+    """STRATA_HC_Q8 as a switch: nothing writes it any more (official_env.py cites setup.py:4469-4470), the engine decides."""
+    return _env_switch("hc_q8_official", HC_Q8, "Hyper-connection experts in Q8_0",
+                       "The layers' hyper-connection down rows in 8-bit instead of 24 times the memory bandwidth "
+                       "saved; the engine turns it on by itself when the model ships those rows as Q8_0, and Strata's "
+                       "setup writes nothing for it any more (official_env.py cites setup.py:4469-4470 and "
+                       "src/program/generate.cpp:4445-4450). " + ENV_FOLLOW + " leaves that answer alone; on or off "
+                       "write one value into your profile, and 0 turns the engine's own reading off.",
+                       "1", "0")
+
+
+#: who says the value, in the shown rows (official_env.py's "source" words of this menu)
+O_ENV_SOURCE = {"profile": "your profile", "official": "Strata's own (official)"}
+
+
+def env_rows(info: dict) -> list[Item]:
+    """One shown row per variable of the environment a start runs with: its final value and where it came from."""
+    out = []
+    for var in sorted(info["final"]):
+        source = info["source"][var]
+        out.append(Item("env:" + var, ENV_GROUP, var + " (shown only)",
+                        "The environment a start runs with for the MODEL OF THIS PROFILE: Strata's own values first, "
+                        "this profile's env over them. This row is the answer of this model, not of the verified file "
+                        "beside it (that file is another model): the row of your own value, where there is one, is "
+                        "elsewhere in this menu (prefer cached experts, skip missed tail experts, adaptive DFlash2 "
+                        "window), and " + ENV_FOLLOW + " of the switches above gives the value back.",
+                        lambda p, var=var, source=source:
+                        f"{info['final'][var]} - {O_ENV_SOURCE[source]}",
+                        locked="A shown row of what a start will run; change your own value by its own row above."))
+    return out
+
+
+def _env_own(p: dict, var: str) -> str:
+    """The value this very profile file names for that variable, and the words for one it names not."""
+    value = (p.get("env") or {}).get(var)
+    return "(nothing in this file)" if value is None else str(value)
+
+
+def env_retired(info: dict) -> list[Item]:
+    """A row per variable of your profile that the engine does not read any more: it is worth deleting by hand, and
+    nothing is deleted here (an older Strata might still read it, and it is your file to keep as you like)."""
+    out = []
+    for var, since in sorted(info["retired"].items()):
+        out.append(Item("retired:" + var, ENV_GROUP, var + " (retired setting)",
+                        "The engine's own settings register (data/settings-register.json) says this setting is retired"
+                        + (f" ({since})" if since else "") + ": the code that read it is gone, so the value in your "
+                        "profile does nothing. Delete it from the profile when you like - the TUI does not touch it, "
+                        "because a Strata older than " + str(since or "that version") + " may still read it.",
+                        lambda p, var=var: _env_own(p, var) + " - your profile, and the engine ignores it",
+                        locked="Shown only: nothing is removed by itself. Edit this profile file to remove it."))
+    return out
+
+
+def env_items(info: dict) -> list[Item]:
+    """The rows of the environment group, in the order the menu shows them: the switches, what the engine ignores, and
+    the shown rows of every value. `info` is official_env.official_environment's answer for the profile of the menu."""
+    return [tail_skip_switch(), hc_q8_switch()] + env_retired(info) + env_rows(info)
+
+
 def differs(item: Item, prof: dict, v: dict) -> bool:
     return item.get(prof) != item.get(v)
 
@@ -733,6 +860,7 @@ TITLES = {
     "vram_reserve": "VRAM reserve", "expert_cache": "Experts in VRAM", "route_prior": "Prefer cached experts", "route_tail_skip": "Skip missed tail experts",
     "refusal": "Refusal vector", "refusal_vector": "Vector file", "refusal_scale": "Strength", "refusal_layers": "Layers",
     "reasoning_close_retry": "Close unfinished thinking", "port": "API port",
+    "tail_skip_official": "Tail skip (Strata's answer)", "hc_q8_official": "Q8_0 rows (engine's own answer)",
 }
 
 
