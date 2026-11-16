@@ -443,22 +443,14 @@ def _route_prior_put(p: dict, text: str) -> None:
     p.setdefault("env", {})["STRATA_ROUTE_PRIOR"] = f"{x:g}"
 
 
-def set_df2_gate(p: dict, text: str) -> None:
-    """STRATA_DF2_GATE: on writes "1" (the engine reads a leading '1', include/strata/spec/window_rule.hpp), off removes it."""
-    env = p.setdefault("env", {})
-    if _onoff(text, "STRATA_DF2_GATE"):
-        env["STRATA_DF2_GATE"] = "1"
-    else:
-        env.pop("STRATA_DF2_GATE", None)
-
-
 def set_server_option(p: dict, key: str, text: str) -> None:
-    """A server option (profiles.SERVER_OPTIONS): on stores true, off removes it so Strata's default (off) applies."""
+    """on/off stores a boolean; follow Strata omits the key (server.py:4871 defaults false)."""
+    value = None if text == "follow Strata" else _onoff(text, key)
     server = p.setdefault("server", {})
-    if _onoff(text, key):
-        server[key] = True
-    else:
+    if value is None:
         server.pop(key, None)
+    else:
+        server[key] = value
     if not server:
         p.pop("server")
 
@@ -586,12 +578,6 @@ ITEMS: list[Item] = [
          "auto = Strata picks per model and card class, with its own window and confidence (0.1.58 on a 12 GB card: IQ3_S -> MTP, UD-IQ4_XS-v31 -> DFlash2 + tuned pack, others -> DFlash2).",
          drafting_of, lambda p, t: set_drafting(p, t), choices=("dflash2", "mtp", "off", "auto"),
          restore=lambda p, v: set_drafting(p, drafting_of(v), v)),
-    Item("df2_gate", "3 Drafting", "STRATA_DF2_GATE",
-         "DFlash2's window from each request's own measured hit rate instead of the fixed --draft-conf (new in 0.1.58, opt-in; Strata measured it on a Mac only). "
-         "May lengthen windows where guesses keep landing and shorten them where they do not.",
-         lambda p: "on" if (p.get("env") or {}).get("STRATA_DF2_GATE", "").startswith("1") else "off", lambda p, t: set_df2_gate(p, t),
-         choices=("off", "on"), when=lambda p: drafting_of(p) in ("dflash2", "auto"),
-         restore=_copy_key(("env", "STRATA_DF2_GATE"))),
     Item("tuned_pack", "3 Drafting", "tuned drafter pack",
          "Strata's fine-tuned DFlash2 drafter (0.1.58, +11% accepted drafts on the 4-bit Unsloth sets). Strata itself uses it where the model and card class have an entry and the file "
          "is downloaded (`strata drafting fetch`); a profile cannot force it.",
@@ -655,12 +641,11 @@ ITEMS: list[Item] = [
          lambda p: "{} {}".format(*_refusal(p)["layers"]), set_refusal_layers, free=True, hint=f"first last, 1-{REFUSAL_LAST_LAYER}",
          restore=lambda p, v: set_refusal_layers(p, "{} {}".format(*_refusal(v)["layers"]))),
     # 6 other
-    Item("reasoning_close_retry", "6 Other", "reasoning_close_retry",
-         "When a reply ends inside its thinking with no answer and no tool call, Strata closes the thinking once and lets the model "
-         "answer, instead of sending an empty reply that makes an agent stop (Strata #1053; off by default). It only acts on such a "
-         "reply; the answer then follows a thought that was cut off. Written to the run config, not to the engine command.",
-         lambda p: "on" if (p.get("server") or {}).get("reasoning_close_retry") is True else "off",
-         lambda p, t: set_server_option(p, "reasoning_close_retry", t), choices=("off", "on"),
+    Item("reasoning_close_retry", "6 Other", "Reasoning close retry",
+         "If the model stops during thinking without an answer, the server adds the thinking-end marker and lets it answer again, at most once per request.",
+         lambda p: ("on" if p["server"]["reasoning_close_retry"] else "off")
+         if "reasoning_close_retry" in (p.get("server") or {}) else "follow Strata",
+         lambda p, t: set_server_option(p, "reasoning_close_retry", t), choices=("on", "off", "follow Strata"),
          restore=_copy_key(("server", "reasoning_close_retry"))),
     Item("port", "6 Other", "port", "The API port. After a change, clients (and STRATA_API in manager.env) must use the new port.",
          lambda p: str(p["port"]), set_port, choices=("8080",), free=True, hint="1024-65535",
@@ -855,11 +840,11 @@ def same(a: dict, b: dict) -> bool:
 TITLES = {
     "max_context": "Context length", "kv": "KV precision", "kv_resident": "KV kept in VRAM", "kv_grow": "KV grows on demand",
     "prefill": "Prompt chunk size", "vision": "Images", "vision_device": "Image reader on", "vision_tokens": "Tokens per image",
-    "drafting": "Drafter", "df2_gate": "Adaptive DFlash2 window", "tuned_pack": "Tuned drafter pack", "draft_model": "DFlash2 pack", "mtp_draft_vocab": "Draft vocabulary", "spec": "Draft window",
+    "drafting": "Drafter", "tuned_pack": "Tuned drafter pack", "draft_model": "DFlash2 pack", "mtp_draft_vocab": "Draft vocabulary", "spec": "Draft window",
     "draft_conf": "DFlash2 confidence", "draft_fallback": "Fallback drafter", "spec_min_p": "MTP confidence",
     "vram_reserve": "VRAM reserve", "expert_cache": "Experts in VRAM", "route_prior": "Prefer cached experts", "route_tail_skip": "Skip missed tail experts",
     "refusal": "Refusal vector", "refusal_vector": "Vector file", "refusal_scale": "Strength", "refusal_layers": "Layers",
-    "reasoning_close_retry": "Close unfinished thinking", "port": "API port",
+    "reasoning_close_retry": "Reasoning close retry", "port": "API port",
     "tail_skip_official": "Tail skip (Strata's answer)", "hc_q8_official": "Q8_0 rows (engine's own answer)",
 }
 

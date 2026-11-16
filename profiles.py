@@ -53,6 +53,8 @@ REFUSAL_DEFAULT = {"enabled": False, "vector": "builtin", "scale": 1.0, "layers"
 #: not from the engine command. Each is on/off; a missing key leaves Strata's default.
 #:   reasoning_close_retry (#1053, off by default): a reply that ends inside its thinking with no answer and no tool call
 #:   is continued once with the thinking closed, instead of reaching the client as an empty answer.
+#: Installed serve/server.py:4871 default False; 10301 requires cfg.get(key) is True;
+#: 6577-6598 closes unfinished thinking and continues at most once, subject to remaining token budget.
 SERVER_OPTIONS = ("reasoning_close_retry",)
 
 #: Engine options that take more than one value (Strata's strata_control/user_args.py MULTI_VALUE_FLAGS).
@@ -384,9 +386,7 @@ def run_config(profile: dict, *, strata_root: Path, components: Path, log_path: 
     refusal = {**REFUSAL_DEFAULT, **(profile.get("refusal") or {})}
     if refusal["enabled"] and not refusal["per_request_default"]:
         cfg["sampling"] = {"experimental_speed_projection": False}
-    for key, on in (profile.get("server") or {}).items():
-        if on:
-            cfg[key] = True                          # server.py: cfg.get(key) is True turns it on; absent = off
+    cfg.update(profile.get("server") or {})          # explicit false stays false; absent follows Strata
     return cfg
 
 
@@ -411,6 +411,14 @@ def missing_files(profile: dict, strata_root: Path) -> list[str]:
     if r["enabled"] and not vector_path(r, strata_root).is_file():
         out.append(f"refusal vector: {vector_path(r, strata_root)}")
     return out
+
+
+def close_retry_label(profile: dict) -> str:
+    """Effective server value and source (serve/server.py:4871, 10301)."""
+    server = profile.get("server") or {}
+    if "reasoning_close_retry" in server:
+        return ("on" if server["reasoning_close_retry"] is True else "off") + " (profile)"
+    return "off (Strata default)"
 
 
 def refusal_label(profile: dict) -> str:

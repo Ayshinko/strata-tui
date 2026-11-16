@@ -1785,7 +1785,7 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
         lines.append(DIM + line + RESET)
     selected = items[pos] if 0 <= pos < len(items) else None
     if selected is not None and selected.kind == "profile" and selected.profile:
-        for line in env_menu_lines(official_info(selected.profile)):
+        for line in env_menu_lines(official_info(selected.profile)) + close_retry_lines(selected.profile):
             lines.append(DIM + line + RESET)
     lines.append(DIM + _label("Model folder:", str(model_root)) + RESET)
     lines.append("")
@@ -2719,6 +2719,10 @@ def run_config_for(prof: dict, engine_log: Path) -> dict:
                             official_env=official_info(prof)["official"])
 
 
+def close_retry_lines(prof: dict) -> list[str]:
+    return [_label("Close retry:", _prof.close_retry_label(prof))]
+
+
 def env_menu_lines(info: dict) -> list[str]:
     """The main menu's two lines of the settings the switches in E are for: what a start runs with and who says so
     (official_env's own words for the value in force)."""
@@ -2975,9 +2979,10 @@ def launch_command_lines(prof: dict, run_path: Path, width: int) -> list[str]:
         lines.append(DIM + "  no Strata run config of this model was found: the official layer has nothing to add" + RESET)
     lines += [BOLD + "Server" + RESET,
               f"  {normal_python()} {ROOT / 'serve' / 'server.py'} --engine strata --config {run_path} --port {prof['port']}"]
-    on = [k for k, v in (prof.get("server") or {}).items() if v is True]
-    if on:
-        lines.append("  run config: " + ", ".join(f'"{k}": true' for k in on))
+    lines += close_retry_lines(prof)
+    server = prof.get("server") or {}
+    if server:
+        lines.append("  run config: " + json.dumps(server))
     lines += [BOLD + "Engine (started by the server)" + RESET, f"  {exe} --serve"]
     lines += ["    " + x for x in _wrap_argv(_prof.engine_argv(prof, ROOT), width - 6)]
     if (prof.get("vision") or {}).get("mode", "off") != "off":
