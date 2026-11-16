@@ -31,7 +31,7 @@ def run_config(prof):
 class ReasoningCloseRetry(unittest.TestCase):
     def test_off_by_default_like_strata(self):
         v = S.verified()
-        self.assertEqual(item().get(v), "off")
+        self.assertEqual(item().get(v), "follow Strata")
         self.assertNotIn("reasoning_close_retry", run_config(v))
         self.assertEqual(S.changed_items(v, v), [])
 
@@ -43,15 +43,39 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.assertIs(cfg["reasoning_close_retry"], True)
         self.assertEqual(cfg["args"], run_config(v)["args"])
         self.assertEqual(cfg["env"], run_config(v)["env"])
-        self.assertEqual(S.changed_items(on, v), ["reasoning_close_retry"])
+        self.assertEqual(S.changed_items(on, v), ["Reasoning close retry"])
 
-    def test_off_and_restore_remove_it(self):
+    def test_off_follow_and_restore(self):
         v = S.verified()
         on = S.apply(item(), v, "on")
-        self.assertNotIn("server", S.apply(item(), on, "off"))
+        off = S.apply(item(), on, "off")
+        self.assertIs(off["server"]["reasoning_close_retry"], False)
+        self.assertIs(run_config(off)["reasoning_close_retry"], False)
+        self.assertEqual(item().get(off), "off")
+        self.assertNotIn("server", S.apply(item(), off, "follow Strata"))
         back = S.restore(item(), on, v)
-        self.assertEqual(item().get(back), "off")
+        self.assertEqual(item().get(back), "follow Strata")
         self.assertNotIn("reasoning_close_retry", run_config(back))
+
+    def test_follow_preserves_other_server_keys_in_setter(self):
+        p = {"server": {"future_option": True, "reasoning_close_retry": True}}
+        S.set_server_option(p, "reasoning_close_retry", "follow Strata")
+        self.assertEqual(p["server"], {"future_option": True})
+
+    def test_home_and_preview_show_effective_value_and_source(self):
+        from unittest.mock import patch
+        from test_official_env import tui
+        for choice, label in (("on", "on (profile)"), ("off", "off (profile)"),
+                              ("follow Strata", "off (Strata default)")):
+            p = S.apply(item(), S.verified(), choice)
+            self.assertEqual(P.close_retry_label(p), label)
+            self.assertIn("Close retry:", " ".join(tui.close_retry_lines(p)))
+            self.assertIn(label, " ".join(tui.close_retry_lines(p)))
+            info = {"final": {}, "source": {}, "retired": {}, "config": None}
+            with patch.object(tui, "official_info", return_value=info):
+                preview = "\n".join(tui.launch_command_lines(p, Path("test.run.json"), 120))
+            self.assertIn("Close retry:", preview)
+            self.assertIn(label, preview)
 
     def test_bad_input_is_refused(self):
         with self.assertRaises(S.Invalid):
@@ -64,7 +88,7 @@ class ReasoningCloseRetry(unittest.TestCase):
             with self.assertRaises(P.ProfileError):
                 P.validate(p)
         P.validate(dict(v, server={"reasoning_close_retry": False}))
-        self.assertNotIn("reasoning_close_retry", run_config(dict(v, server={"reasoning_close_retry": False})))
+        self.assertIs(run_config(dict(v, server={"reasoning_close_retry": False}))["reasoning_close_retry"], False)
 
     def test_saved_and_loaded_unchanged(self):
         on = S.apply(item(), S.verified(), "on")

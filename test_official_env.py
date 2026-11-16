@@ -255,18 +255,18 @@ class ToldButNotRemoved(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.prof = profile({"STRATA_DF2_GATE": "1", "STRATA_LIVE_SETTING": "1"})
-        self.root = root_folder(self, retired=("STRATA_DF2_GATE",), live=("STRATA_LIVE_SETTING",))
+        self.prof = profile({"STRATA_TEST_RETIRED": "1", "STRATA_LIVE_SETTING": "1"})
+        self.root = root_folder(self, retired=("STRATA_TEST_RETIRED",), live=("STRATA_LIVE_SETTING",))
 
     def info(self):
         return O.official_environment(self.prof, strata_root=self.root, gguf_q8_hc=False)
 
     def test_a_retired_variable_is_named_and_its_live_sibling_is_not(self):
-        self.assertEqual(self.info()["retired"], {"STRATA_DF2_GATE": "v0.2.12"})
+        self.assertEqual(self.info()["retired"], {"STRATA_TEST_RETIRED": "v0.2.12"})
 
     def test_the_row_of_it_is_shown_only_and_names_the_version(self):
         rows = {i.key: i for i in S.env_items(self.info())}
-        row = rows["retired:STRATA_DF2_GATE"]
+        row = rows["retired:STRATA_TEST_RETIRED"]
         self.assertTrue(row.locked)
         self.assertIn("v0.2.12", row.desc)
         self.assertEqual(row.get(self.prof), "1 - your profile, and the engine ignores it")
