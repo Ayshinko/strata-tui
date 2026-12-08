@@ -188,6 +188,13 @@ def _check_reserve(text, p):
     return str(n)
 
 
+def _check_pool_workers(text, p):
+    n = _int(text, "--pool-workers")
+    if not 1 <= n <= 64:
+        raise Invalid("--pool-workers must be 1-64 (CPU lane threads; unset = one a physical core but the host's)")
+    return str(n)
+
+
 def _check_expert_cache(text, p):
     if text == "auto":
         return text
@@ -292,15 +299,25 @@ def dflash2_dir(prof: dict) -> Path | None:
     return folder if folder and folder.is_dir() else None
 
 
-def dflash2_packs(prof: dict) -> list[Path]:
-    """The drafter files to choose from (``*.pack`` of that folder): Strata's tuned pack first, then its stock one, then the
-    other files by name; [] when the folder is not here. The order says which preset word is [a], [b]... in the menu."""
+#: the plain Q4_0 pack is the intermediate file the stock one is converted from (Q4_0 selector rows are the stock pack):
+#: it is not offered as a preset, but its file name or path still picks it
+INTERMEDIATE_SUFFIX = ".q4_0.pack"
+
+
+def dflash2_packs(prof: dict, *, every: bool = False) -> list[Path]:
+    """The drafter files to choose from (``*.pack`` of that folder): the stock pack first, then the tuned one, then the
+    other files by name; [] when the folder is not here. The order says which preset word is [a], [b]... in the menu.
+    The intermediate plain Q4_0 pack is left out unless every=True (or the profile runs it now)."""
     folder = dflash2_dir(prof)
     try:
         paths = sorted(folder.glob("*.pack")) if folder else []
     except OSError:
         return []
-    return sorted(paths, key=lambda p: ({"tuned (strata1)": 0, "stock (selq4)": 1}.get(pack_name(prof, str(p)), 2), str(p)))
+    if not every:
+        current = str(get_flag(prof, "--draft-model") or "")
+        paths = [p for p in paths if not p.name.endswith(INTERMEDIATE_SUFFIX) or str(p) == current]
+    order = {"stock (selq4)": 0, "tuned (strata1)": 1}
+    return sorted(paths, key=lambda p: (order.get(pack_name(prof, str(p)), 2), str(p)))
 
 
 def pack_name(prof: dict, value: Any) -> str:
@@ -320,6 +337,8 @@ def pack_name(prof: dict, value: Any) -> str:
         return "tuned (strata1)"
     if name == stock or (name.endswith(".q4_0-selq4.pack") and ".strata1." not in name):
         return "stock (selq4)"
+    if name.startswith("dflash2-0.1.60"):
+        return "0.1.60 (same file as selq4)"            # a renamed copy of the stock pack, kept with the 0.1.60 backup
     return name[:-len(".pack")] if name.endswith(".pack") else name
 
 
@@ -338,6 +357,10 @@ def pack_by_word(prof: dict) -> dict:
     all readable without case (the menu's input does not care about it)."""
     out: dict[str, Path] = {}
     for word, path in zip(pack_choices(prof), dflash2_packs(prof)):
+        for key in (word, path.name, path.name[:-len(".pack")] if path.name.endswith(".pack") else path.name):
+            out.setdefault(key.lower(), path)
+    for path in dflash2_packs(prof, every=True):                 # the files not offered as presets, by their names
+        word = pack_name(prof, str(path))
         for key in (word, path.name, path.name[:-len(".pack")] if path.name.endswith(".pack") else path.name):
             out.setdefault(key.lower(), path)
     return out
@@ -359,7 +382,7 @@ def set_pack(prof: dict, text: str) -> None:
         hit = path
     if hit is None:
         near = sorted(k for k in found if t.lower() in k)
-        if len(near) == 1:
+        if len({found[k] for k in near}) == 1:                   # several words of one and the same file
             hit = found[near[0]]
         elif near:
             raise Invalid(f"'{text}' names several drafter files: " + ", ".join(near) + " (say which one)")
@@ -441,6 +464,19 @@ def _route_prior_put(p: dict, text: str) -> None:
     if not 0 <= x <= 2.0:
         raise Invalid("STRATA_ROUTE_PRIOR must be 0-2.0 (0 = off; owner range)")
     p.setdefault("env", {})["STRATA_ROUTE_PRIOR"] = f"{x:g}"
+
+
+def _prefill_warm_put(p: dict, text: str) -> None:
+    """STRATA_PREFILL_WARM: unset = the engine default (on since engine 0.1.65: the BF16/FP16 GEMM libraries load
+    before the expert cache, so the cache gets fewer slots), off = "0" (they load at the first long prompt instead)."""
+    t = str(text).strip().lower()
+    env = p.setdefault("env", {})
+    if t in ("default", "", "on", "1"):
+        env.pop("STRATA_PREFILL_WARM", None)
+    elif t in ("off", "0"):
+        env["STRATA_PREFILL_WARM"] = "0"
+    else:
+        raise Invalid("STRATA_PREFILL_WARM: default (on) or off")
 
 
 def set_server_option(p: dict, key: str, text: str) -> None:
@@ -612,6 +648,11 @@ ITEMS: list[Item] = [
     _flag_item("expert_cache", "4 VRAM & experts", "--expert-cache",
                "Experts kept in VRAM. auto = fill the free VRAM; a fixed number leaves VRAM for other programs.",
                choices=("auto",), free=True, hint="auto or a number >= 0 (format checked only)", check=_check_expert_cache),
+    _flag_item("pool_workers", "4 VRAM & experts", "--pool-workers",
+               "CPU lane threads: the engine's CPU expert pool workers, for the experts not in VRAM. Unset = one a physical core "
+               "but the host thread's (5 on a 6-core CPU). More than the physical cores uses the hyper-threads, which share the "
+               "memory bandwidth; measure before keeping it.",
+               free=True, hint="1-64 (unset = engine default)", check=_check_pool_workers),
     Item("route_prior", "4 VRAM & experts", "STRATA_ROUTE_PRIOR",
          "Routing prefers experts already in VRAM (environment variable). Faster decode on small cards; Strata's docs note repetition and weaker results in long agent sessions (#4402). 0 = off.",
          lambda p: (p.get("env") or {}).get("STRATA_ROUTE_PRIOR", "(not set = off)"), _route_prior_put,
@@ -623,6 +664,13 @@ ITEMS: list[Item] = [
          lambda p: (p.get("env") or {}).get("STRATA_ROUTE_TAIL_SKIP", "default (7 = on)"), _tail_skip_put,
          choices=("default", "0", "7"), free=True, hint="default, 0 (off) or 1-9",
          restore=_copy_key(("env", "STRATA_ROUTE_TAIL_SKIP"))),
+    Item("prefill_warm", "4 VRAM & experts", "STRATA_PREFILL_WARM",
+         "Engine 0.1.65+ warms the BF16/FP16 GEMM libraries before the expert cache is sized: about 0.2 GiB less cache "
+         "(2302 -> 2192 slots on a 12 GB card) but more VRAM left after loading. off = the libraries load at the first "
+         "long prompt instead (more slots, tighter VRAM, as in 0.1.64).",
+         lambda p: "off" if (p.get("env") or {}).get("STRATA_PREFILL_WARM") == "0" else "default (on)", _prefill_warm_put,
+         choices=("default", "off"), hint="default (on) or off",
+         restore=_copy_key(("env", "STRATA_PREFILL_WARM"))),
     # 5 refusal control
     Item("refusal", "5 Refusal vector", "refusal vector",
          "Removes the model's refusal direction (Strata's experimental speed projection). The model declines far fewer requests: a safety behaviour is removed and you are responsible for the output; Strata measured 0.2-0.4% more time per token.",

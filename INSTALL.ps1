@@ -10,7 +10,7 @@ param()
 
 $ErrorActionPreference = "Stop"
 $Repo = Split-Path -Parent $MyInvocation.MyCommand.Path
-foreach ($name in @("STRATA-TUI.py", "STRATA-TUI.bat", "manager_config.py", "manager_identity.py", "vram.py", "deepseek_settings.py", "deepseek_bench.py", "manager.env.example")) {
+foreach ($name in @("STRATA-TUI.py", "STRATA-TUI.bat", "manager_config.py", "manager_identity.py", "manager.env.example")) {
     if (-not (Test-Path (Join-Path $Repo $name))) {
         throw "Missing STRATA-TUI file in checkout: $name"
     }
@@ -26,4 +26,4 @@ $lnk.Description = "Lightweight Strata terminal control interface"
 $lnk.Save()
 
 Write-Host "STRATA-TUI shortcut created: $lnkPath"
-Write-Host "Configure STRATA_ROOT in manager.env before first launch."
+Write-Host "The Strata install is found automatically; set STRATA_ROOT in manager.env only to use another one."

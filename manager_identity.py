@@ -129,7 +129,7 @@ def display_title(family: str | None, model: str | None, variant: str | None,
     and the TUI so both present the same model identity."""
     root = manager_config.strata_root()
     try:
-        sys.path.insert(0, str(root))
+        sys.path.insert(0, str(manager_config.source_dir(root)))
         import setup
         ft = setup.FAMILIES.get(family or "", {}).get("title") or family or "unknown"
     except Exception:
@@ -255,7 +255,7 @@ def prepare_variant(args) -> int:
     setup.py is never patched; official Strata updates cannot conflict with this.  The model files
     in --gguf-dir are only read.  Returns the process exit code (0 = installed)."""
     root = Path(args.root).expanduser().resolve()
-    if not (root / "setup.py").is_file():
+    if not (manager_config.source_dir(root) / "setup.py").is_file():
         print(f"  [x] {root} is no Strata checkout (no setup.py)")
         return 1
     if not re_allowed(args.variant or ""):
@@ -265,7 +265,7 @@ def prepare_variant(args) -> int:
     if not variant:
         print("  [x] --variant is empty")
         return 1
-    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(manager_config.source_dir(root)))
     import setup
     fam = setup.FAMILIES[args.family]
     tag = (fam["tag"] + args.model).lower()
@@ -289,7 +289,7 @@ def prepare_variant(args) -> int:
         print(f"  [x] prepare failed: {e} - nothing was changed")
         return 1
     try:
-        cmd = [sys.executable, str(root / "setup.py"), "--family", args.family, "--model", args.model,
+        cmd = [sys.executable, str(manager_config.source_dir(root) / "setup.py"), "--family", args.family, "--model", args.model,
                "--gguf-dir", str(Path(args.gguf_dir)), "--context", str(args.context),
                "--vision", args.vision, "--no-start", "--yes"]
         log = open(args.log, "a", encoding="utf-8", errors="replace") if args.log else None
@@ -326,7 +326,7 @@ def _convert_fresh(tag: str, variant: str, root: Path) -> None:
     """Turn the just-written canonical install (fresh pack + config from the official run) into the
     variant install: its own pack folder and config, with its own model_name and aliases, and the
     canonical log path.  The pack is RENAMED (same volume: no copy, no extra disk use)."""
-    setup_dir = str(root)
+    setup_dir = str(manager_config.source_dir(root))
     sys.path.insert(0, setup_dir)
     import setup
     cfg_path = root / f"strata-{tag}.json"
@@ -384,7 +384,7 @@ def apply_settings(args) -> int:
     if not cfg_path.is_file():
         print(f"  [x] no such config: {cfg_path}")
         return 1
-    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(manager_config.source_dir(root)))
     import setup
     try:
         cfg = _read_config(cfg_path)

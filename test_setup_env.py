@@ -7,7 +7,7 @@ from test_merged_load import tui
 
 class SetupEnv(unittest.TestCase):
     def test_setup_py_gets_the_installer_mode(self):
-        env = tui.setup_env([tui.normal_python(), str(tui.ROOT / "setup.py"), "--family", "qwen", "--yes"])
+        env = tui.setup_env([tui.normal_python(), str(tui.SOURCE / "setup.py"), "--family", "qwen", "--yes"])
         self.assertIsNotNone(env)
         self.assertEqual(env["STRATA_CONTROL_INSTALL"], "1")
         self.assertTrue(env["STRATA_INSTALL_DIR"])

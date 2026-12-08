@@ -37,6 +37,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import webbrowser
@@ -58,9 +59,9 @@ if str(TUI_DIR) not in sys.path:
     sys.path.insert(0, str(TUI_DIR))
 import manager_config as _mcfg        # noqa: E402
 import manager_identity               # noqa: E402
-import vram as _vram                  # noqa: E402  (LOAD MODEL VRAM helpers)
 
 ROOT = _mcfg.strata_root()            # the OFFICIAL Strata checkout this launcher drives
+SOURCE = _mcfg.source_dir(ROOT)
 
 SETTINGS_FILE = Path.home() / ".strata-tui.json"
 RUNTIME_FILE = Path(tempfile.gettempdir()) / (
@@ -77,21 +78,21 @@ except OSError:
     pass
 
 
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
 
 try:
     import setup as strata_setup
 except Exception as e:
-    print("Cannot import Strata setup.py (the official checkout at STRATA_ROOT).")
-    print(f"STRATA-TUI checkout: {TUI_DIR}; set STRATA_ROOT in {TUI_DIR / 'manager.env'}.")
+    print(f"Cannot import Strata setup.py from {SOURCE} (found as: {_mcfg.detect_strata_root()[1] or '?'}).")
+    print(f"STRATA-TUI checkout: {TUI_DIR}; to use another install, set STRATA_ROOT in {TUI_DIR / 'manager.env'}.")
     print()
     print(e)
     raise SystemExit(1)
 
 try:
-    if str(ROOT / "tools") not in sys.path:
-        sys.path.insert(0, str(ROOT / "tools"))
+    if str(SOURCE / "tools") not in sys.path:
+        sys.path.insert(0, str(SOURCE / "tools"))
     from gguf_reader import GGUFFile
 except Exception as e:
     print("Cannot import Strata tools/gguf_reader.py (the official checkout).")
@@ -161,7 +162,8 @@ def _decode_windows_key(ch: str) -> str:
     import msvcrt
     if ch in ("\x00", "\xe0"):
         ch2 = msvcrt.getwch()
-        return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT", "S": "DEL"}.get(ch2, "")
+        return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT", "S": "DEL",
+                "I": "PGUP", "Q": "PGDN", "G": "HOME", "O": "END"}.get(ch2, "")
     if ch == "\r":
         return "ENTER"
     if ch == "\x1b":
@@ -198,10 +200,11 @@ def read_key(timeout: float | None = None) -> str | None:
             ready, _, _ = select.select([sys.stdin], [], [], 0.03)
             if ready:
                 seq = sys.stdin.read(2)
-                if seq == "[3":                      # Delete: ESC [ 3 ~
-                    sys.stdin.read(1)
-                    return "DEL"
-                return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT"}.get(seq, "ESC")
+                keys = {"[3": "DEL", "[5": "PGUP", "[6": "PGDN"}
+                if seq in keys and sys.stdin.read(1) == "~":
+                    return keys[seq]
+                return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT",
+                        "[H": "HOME", "[F": "END", "OH": "HOME", "OF": "END"}.get(seq, "ESC")
             return "ESC"
         if ch in ("\r", "\n"):
             return "ENTER"
@@ -231,50 +234,12 @@ def save_settings(data: dict):
         pass
 
 
-def _kv_allocation_key(item) -> str:
-    """Stable per-config key in the existing per-user TUI settings file."""
-    try:
-        return str(Path(item.path).expanduser().resolve()).casefold()
-    except (OSError, TypeError, ValueError):
-        return str(item.path).casefold()
 
 
-def load_kv_allocation(item) -> dict | None:
-    allocations = load_settings().get("kv_allocations")
-    if not isinstance(allocations, dict):
-        return None
-    value = allocations.get(_kv_allocation_key(item))
-    if not isinstance(value, dict):
-        return None
-    vram, ram = value.get("kv_vram"), value.get("kv_ram")
-    if (isinstance(vram, int) and not isinstance(vram, bool) and vram >= 0 and
-            isinstance(ram, int) and not isinstance(ram, bool) and ram >= 0):
-        return {"kv_vram": vram, "kv_ram": ram,
-                "context": vram + ram}
-    return None
 
 
-def save_kv_allocation(item, kv_vram: int, kv_ram: int) -> None:
-    """Persist allocations on explicit Load, alongside existing user settings."""
-    settings = load_settings()
-    allocations = settings.get("kv_allocations")
-    if not isinstance(allocations, dict):
-        allocations = {}
-    allocations[_kv_allocation_key(item)] = {
-        "kv_vram": kv_vram, "kv_ram": kv_ram,
-        "context": kv_vram + kv_ram,
-    }
-    settings["kv_allocations"] = allocations
-    save_settings(settings)
 
 
-def initial_kv_allocation(item) -> dict:
-    """Use this model's saved choice, or the product's ordinary 32K + 32K default."""
-    saved = load_kv_allocation(item)
-    if saved is not None:
-        return saved
-    return {"kv_vram": DEFAULT_KV_VRAM, "kv_ram": DEFAULT_KV_RAM,
-            "context": DEFAULT_KV_VRAM + DEFAULT_KV_RAM}
 
 
 def default_model_root() -> Path:
@@ -397,22 +362,6 @@ def config_ready(cfg: dict, config_path: Path | None = None) -> tuple[bool, list
             problems = [f"{p['name']}: {p.get('path') or p.get('reason', 'missing')}"
                         for p in report['components']
                         if p.get('required') and p['status'] in ('missing', 'invalid')]
-            if cfg.get("arch") == "deepseek41" and not problems:
-                args = list(cfg.get("args") or [])
-                raw_pack = arg_value(args, "--pack")
-                if not raw_pack:
-                    problems.append("DeepSeek config has no --pack path")
-                else:
-                    exe = doctor._location(cfg['exe'], cfg, config_path)
-                    pack = doctor._location(raw_pack, cfg, config_path)
-                    if exe.name.lower() not in ('strata-dsv41.exe', 'strata-dsv41'):
-                        problems.append("DeepSeek requires the separate strata-dsv41 engine")
-                    elif not (pack / 'tensors.txt').is_file() or not (pack / 'ds4.txt').is_file():
-                        problems.append(f"DeepSeek pack is incomplete: {pack} (ds4.txt / tensors.txt missing)")
-                    else:
-                        good, why = strata_setup.dsv41_pack_info(exe, pack, cfg.get('lib_dirs'))
-                        if not good:
-                            problems.append("DeepSeek pack check: " + why.strip()[-600:])
             return not problems, problems
         except Exception as exc:
             return False, [f"Official component check: {exc}"]
@@ -498,18 +447,6 @@ def config_source_gguf(cfg: dict) -> Path | None:
         p = Path(shard)
         if p.parent.is_dir():
             return p.parent
-    if cfg.get('arch') == 'deepseek41':
-        pack = arg_value(list(cfg.get('args') or []), '--pack')
-        if pack:
-            try:
-                with (Path(pack) / 'ds4.txt').open(encoding='utf-8') as manifest:
-                    for line in manifest.read(65536).splitlines():
-                        if line.startswith('model_dir '):
-                            source = Path(line[len('model_dir '):].strip())
-                            if source.is_dir():
-                                return source
-            except OSError:
-                pass
     return None
 
 
@@ -522,9 +459,9 @@ def config_source_gguf(cfg: dict) -> Path | None:
 # (include/strata/artifact/gguf_reader.hpp::check_architecture).
 ARCH_REQUIRED = {
     "general.architecture": "qwen4exp",
-    "qwen4exp.block_count": 48,
-    "qwen4exp.embedding_length": 2560,
-    "qwen4exp.attention.head_count": 24,
+    "qwen4exp.block_count": 41,
+    "qwen4exp.embedding_length": 2048,
+    "qwen4exp.attention.head_count": 16,
     "qwen4exp.attention.head_count_kv": 2,
 }
 ARCH_PRESENCE_ONLY = (
@@ -578,30 +515,8 @@ def validate_own_headers(folder: Path, family: str, model: str) -> HeaderCheck:
             pin = pins.get(path.name)
             if pin is None or path.stat().st_size != pin[0]:
                 raise ValueError(f"{path.name}: size does not match the official pinned file")
-            if arch == "deepseek41":
-                # The generic preflight does not know DeepSeek's integer Engram
-                # metadata or MXFP8. Use this backend's installed pack reader.
-                from tools.dsv41 import pack_gguf as backend
-                g = backend.Gguf(path)
-                if g.version != 3:
-                    raise ValueError("DeepSeek requires GGUF v3")
-                problem = backend.short(g)
-                if problem:
-                    raise ValueError(problem)
-                md = g.kv
-                types = Counter()
-                for name, typ, dims, offset in g.tensors:
-                    if typ not in backend.TYPES and typ not in (26, 27):
-                        raise ValueError(f"{path.name}: unsupported DeepSeek tensor type {typ}")
-                    if "_exps" in name:
-                        if typ not in backend.TYPES:
-                            raise ValueError(f"{path.name}: unsupported expert encoding {typ}")
-                        types[backend.TYPES[typ][0]] += 1
-                report = {"architecture": md.get("general.architecture"),
-                          "expert_tensor_types": dict(types), "tensor_count_scanned": len(g.tensors)}
-            else:
-                report = inspect_metadata(path)
-                md = GGUFFile(path).metadata
+            report = inspect_metadata(path)
+            md = GGUFFile(path).metadata
             if i == 0 and report.get("architecture") != arch:
                 raise ValueError(f"Architecture is {report.get('architecture')!r}; {family} requires {arch!r}")
             if report.get("architecture") not in (None, arch):
@@ -866,6 +781,21 @@ def installed_configs(conf_root: Path | None = None) -> list[Item]:
     for p in sorted(conf_root.glob("strata-*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             cfg = read_json(p)
+            if _shape.shape_of(cfg):
+                # A shape engine's config (Hy4-Flash, Inkling-2-Mini, Qwen4-35B-A3B): it is listed and started through its
+                # shape profile (shape_items), never as a Flash-Next config - setup.py's family table would misname it.
+                continue
+            # Newer official releases retire model families without deleting their configs.
+            # Check this before identity/readiness: missing packs must not mask retirement.
+            try:
+                from strata_control import retired
+            except ImportError:
+                retired = None  # Older Strata releases may still support these models.
+            if retired is not None and retired.config_file_reason(p):
+                items.append(Item("config", cfg.get("model_name") or p.stem, "UNSUPPORTED", p,
+                                  cfg=cfg, reason="DeepSeek - no longer supported by this version of Strata. "
+                                  "Config and model files are left unchanged."))
+                continue
             family, model, variant, context = config_identity(p)
             if not family or not model:
                 items.append(Item("config", cfg.get("model_name") or p.stem, "BROKEN", p,
@@ -1002,16 +932,118 @@ def gguf_first_files(folder: Path) -> list[Path]:
         return []
 
 
+# Shape-engine GGUFs (shape_profiles.py): setup.py's family table does not know them, so without this check
+# infer_family() falls back to "qwen" and the header check builds Qwen shard names in their folder.  Only Inkling
+# is mapped: the Hy4 GGUFs (arch hy_v4_flash) keep their UNSUPPORTED row.
+SHAPE_GGUF_ARCHES = {"inkling2_loop": "inkling2", "inkling2": "inkling2"}
+_GGUF_ARCH: dict[str, tuple] = {}
+
+
+def gguf_architecture(path: Path) -> str | None:
+    """general.architecture of one GGUF file (header only, cached by size and mtime); None when unreadable."""
+    try:
+        st = path.stat()
+        stamp = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+    hit = _GGUF_ARCH.get(str(path))
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        arch = GGUFFile(path).metadata.get("general.architecture")
+        arch = str(arch) if arch else None
+    except Exception:
+        arch = None
+    _GGUF_ARCH[str(path)] = (stamp, arch)
+    return arch
+
+
+def shape_gguf_bases() -> dict[str, Path]:
+    """{resolved --native GGUF path (casefold): official shape config} for the install folders."""
+    out: dict[str, Path] = {}
+    for base in _shape.find_bases(shape_install_dirs()):
+        try:
+            native = _shape.arg_value(_shape._read(base).get("args") or [], "--native")
+            if native and native.lower().endswith(".gguf"):
+                out.setdefault(str(Path(native).resolve()).casefold(), base)
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def shape_model_draft(base: Path) -> Path:
+    """The disposable shape profile behind a shape MODEL row (like config_profile_page's model-drafts)."""
+    return STATE_DIR / "model-drafts" / ("shape-" + _smash(str(Path(base).resolve()))[:16] + ".json")
+
+
+def shape_model_item(first: Path, shape: str, bases: dict[str, Path]) -> Item:
+    """A MODEL row for a shape-engine GGUF: launchable through the official config that uses it."""
+    fam = _shape.SHAPES[shape]["title"]
+    stem = first.stem
+    label = stem[len(fam) + 1:] if stem.casefold().startswith(fam.casefold() + "-") else stem
+    title = f"{fam} {label}"
+    try:
+        base = bases.get(str(first.resolve()).casefold())
+    except OSError:
+        base = None
+    if base is None:
+        return Item("shape_model", title, "NO CONFIG", first.parent, first_gguf=first,
+                    reason=f"{first.name}: no official Strata config uses this file yet "
+                           f"(arch {gguf_architecture(first)}); launch it once from Strata to make one")
+    draft = shape_model_draft(base)
+    prof = None
+    if draft.exists():
+        try:
+            prof = _shape.load(draft)
+        except (OSError, ValueError):
+            prof = None
+    if prof is None:
+        prof = {"schema": _shape.SCHEMA, "name": title, "shape": shape, "base": str(base), "values": {}}
+    item = shape_item(draft, prof)
+    item.kind, item.first_gguf = "shape_model", first
+    ctx = _shape.arg_value((item.cfg or {}).get("args") or [], "--max-context")
+    item.title = title + (f"  ·  {int(ctx) // 1024}K" if ctx and ctx.isdigit() else "")
+    if item.status == "READY":
+        item.reason = f"{first.name} · official config {base.name} · port {cfg_port(item.cfg)}"
+    return item
+
+
+def shape_model_page(item: Item, *, launch: bool = False) -> None:
+    """Launch or edit a shape MODEL row through its disposable profile (written on first use)."""
+    try:
+        if not item.profile_path.exists():
+            _shape.save(item.profile_path, item.profile)
+        draft = shape_item(item.profile_path, _shape.load(item.profile_path))
+        if launch:
+            start_shape(draft)
+        else:
+            shape_settings_page(item.profile_path)
+    except (OSError, ValueError) as exc:
+        log_page('ERROR', str(exc), None, sources=[])
+
+
 def gguf_items(root: Path, covered_keys: set[tuple]) -> tuple[list[Item], list[Item]]:
     """Raw GGUF discovery with the V4 verification.  A raw GGUF is hidden only
     for an identity that is HEALTHY (READY) or already repairable (PREPARE):
     a BROKEN config must not suppress its own recovery candidate."""
     supported = []
     unsupported = []
+    shape_bases = None
 
     for folder in top_level_model_folders(root):
         for first in gguf_first_files(folder):
             identity = official_file_identity(first)
+            if not identity:
+                if first.name.casefold().startswith("dspark"):
+                    continue          # Inkling's DSpark drafter (shape_profiles.DSPARK_DEFAULT): not a model, not counted
+                shape = SHAPE_GGUF_ARCHES.get(gguf_architecture(first) or "")
+                if shape:
+                    if shape_bases is None:
+                        shape_bases = shape_gguf_bases()
+                    row = shape_model_item(first, shape, shape_bases)
+                    if row.status != "NO CONFIG":      # no official config uses it: not shown, not counted
+                        supported.append(row)
+                    continue
             auxiliary_family = next((f for f, d in official_families().items()
                                      if any(first.name in (n, getattr(strata_setup, 'DSV41_LEGACY_NAMES', {}).get(n))
                                             for md in d.get('models', {}).values() for n in md.get('shared', []))), None)
@@ -1077,23 +1109,6 @@ def gguf_items(root: Path, covered_keys: set[tuple]) -> tuple[list[Item], list[I
 
             if family in getattr(strata_setup, 'MULTI_FILE_FAMILIES', {}):
                 reason = f'Native preparation required ({check.architecture}); SHA-256 verification and pack check pending.'
-                if check.architecture == 'deepseek41':
-                    from types import SimpleNamespace
-                    args = SimpleNamespace(gguf_dir=str(folder), models_dir=str(ROOT / 'models'))
-                    definition = official_families()[family]
-                    shared_dir = strata_setup.dsv41_shared_dir(args, definition)
-                    pending = []
-                    if strata_setup.dsv41_exe(ROOT / 'engine') is None:
-                        pending.append('separate DeepSeek engine')
-                    for name in official_models(family)[model].get('shared', []):
-                        artifact = strata_setup.dsv41_find_shared(args, name, folder, shared_dir)
-                        if not artifact.is_file():
-                            pending.append(name)
-                    reason += (' Engram/DSpark shared inputs missing: ' + ', '.join(pending)
-                               if pending else ' Engram/DSpark shared inputs present; official verification still required.')
-                    if pending:
-                        reason += '; official setup may download these prerequisites.'
-
             supported.append(Item(
                 "gguf", title, "PREPARE", folder,
                 family=family, model=model, variant=var,
@@ -1127,14 +1142,46 @@ def ready_pack_items(root: Path, covered_keys: set[tuple]) -> list[Item]:
 
 
 def all_items(model_root: Path, show_unsupported: bool, conf_root: Path | None = None) -> tuple[list[Item], int]:
-    configs = installed_configs(conf_root)
+    profiles = profile_items()
+    if conf_root is not None:
+        configs = installed_configs(conf_root)
+    else:
+        # Official setup writes run configs to setup_install_dir() (E:\strata\install), not ROOT:
+        # scan both so a model prepared by setup shows READY and can be launched.
+        configs, roots = [], []
+        for d in (ROOT, setup_install_dir()):
+            try:
+                if d.is_dir() and all(d.resolve() != r.resolve() for r in roots):
+                    roots.append(d)
+                    configs += installed_configs(d)
+            except OSError:
+                pass
+        # Official configs already driven by a shape profile are listed through that profile.
+        shape_bases = set()
+        for x in profiles:
+            if x.kind == "shape" and x.profile and x.profile.get("base"):
+                try:
+                    shape_bases.add(Path(x.profile["base"]).resolve())
+                except OSError:
+                    pass
+        configs = [x for x in configs if x.path.resolve() not in shape_bases]
     covered = {
         (x.family, x.model, x.variant)
         for x in configs
         if x.status in ("READY", "PREPARE") and x.family and x.model
     }
     supported, unsupported = gguf_items(model_root, covered)
-    items = profile_items() + configs + supported + ready_pack_items(model_root, covered)
+    # Installed configs are internal model records, never separate user entries.
+    models = [x for x in configs if x.status != "UNSUPPORTED"]
+    seen = set()
+    unique_models = []
+    for item in models:
+        identity = (item.family, item.model, item.variant)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        unique_models.append(item)
+    items = profiles + unique_models + supported + ready_pack_items(model_root, covered)
     if show_unsupported:
         items += unsupported
     return items, len(unsupported)
@@ -1159,7 +1206,7 @@ def prepare_command(item: Item) -> list[str]:
     restores the canonical install - setup.py is never patched, nothing is duplicated."""
     gguf_dir = item.prepare_dir or item.path
     if official_families().get(item.family, {}).get('ready'):
-        return [normal_python(), str(ROOT / 'setup.py'),
+        return [normal_python(), str(SOURCE / 'setup.py'),
                 '--family', item.family, '--model', item.model,
                 '--models-dir', str(gguf_dir),
                 *(['--context', str(item.context)] if item.context else []),
@@ -1169,7 +1216,7 @@ def prepare_command(item: Item) -> list[str]:
         # Never force the Flash-Next 64K or variant wrapper onto another backend.
         raw_pack = arg_value(list((item.cfg or {}).get('args') or []), '--pack')
         data_dir = Path(raw_pack).parent.parent if raw_pack else None
-        return [normal_python(), str(ROOT / "setup.py"),
+        return [normal_python(), str(SOURCE / "setup.py"),
                 "--family", item.family, "--model", item.model,
                 "--gguf-dir", str(gguf_dir),
                 *(["--data-dir", str(data_dir)] if data_dir else []),
@@ -1194,7 +1241,7 @@ def prepare_command(item: Item) -> list[str]:
             "--log", str(LOG_FILE),
         ]
     return [
-        normal_python(), str(ROOT / "setup.py"),
+        normal_python(), str(SOURCE / "setup.py"),
         "--family", item.family,
         "--model", item.model,
         "--gguf-dir", str(gguf_dir),
@@ -1220,7 +1267,7 @@ def setup_env(cmd: list) -> dict | None:
     config names "component:strata-engine" (the components folder's engine). None (inherit) for any command that is not
     this checkout's setup.py."""
     try:
-        is_setup = len(cmd) > 1 and Path(cmd[1]).resolve() == (ROOT / "setup.py").resolve()
+        is_setup = len(cmd) > 1 and Path(cmd[1]).resolve() == (SOURCE / "setup.py").resolve()
     except OSError:
         is_setup = False
     if not is_setup:
@@ -1282,8 +1329,27 @@ def runtime_clear():
         pass
 
 
+def maintain_files():
+    """Bound companion logs and disposable drafts without touching models or profiles."""
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+            LOG_FILE.replace(LOG_FILE.with_suffix('.log.1'))
+        drafts = STATE_DIR / 'model-drafts'
+        if drafts.is_dir():
+            cutoff = time.time() - 30 * 86400
+            active = (runtime_load() or {}).get('profile')
+            for path in drafts.iterdir():
+                if active and path.resolve() == Path(active).resolve():
+                    continue
+                if path.is_file() and path.suffix in ('.json', '.bak') and path.stat().st_mtime < cutoff:
+                    path.unlink()
+    except OSError:
+        pass
+
+
 def append_log(message: str):
     try:
+        maintain_files()
         with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as f:
             f.write(message.rstrip() + "\n")
     except OSError:
@@ -1291,7 +1357,7 @@ def append_log(message: str):
 
 
 def start_item(item: Item) -> tuple[subprocess.Popen, int] | None:
-    if item.kind not in ("config", "profile") or item.status != "READY" or not item.cfg:
+    if item.kind not in ("config", "profile", "shape") or item.status != "READY" or not item.cfg:
         append_log("This model is not ready. Prepare it first.")
         return None
 
@@ -1308,38 +1374,26 @@ def start_item(item: Item) -> tuple[subprocess.Popen, int] | None:
     log.write(f"\n\n--- START {time.strftime('%Y-%m-%d %H:%M:%S')} {item.path.name} ---\n")
     log.flush()
 
-    cmd = [
-        normal_python(),
-        str(ROOT / "serve" / "server.py"),
-        "--engine", "strata",
-        "--config", str(item.path),
-        "--port", str(port),
-    ]
+    if item.kind == "shape":
+        # Hy4 / Inkling: only the active control component knows these engines (shape_profiles.control_dir)
+        cmd = _shape.launch_command(Path(item.cfg["cwd"]), item.path, port)
+        run_cwd = str(item.cfg["cwd"])
+    else:
+        cmd = [
+            normal_python(),
+            str(SOURCE / "serve" / "server.py"),
+            "--engine", "strata",
+            "--config", str(item.path),
+            "--port", str(port),
+        ]
+        run_cwd = str(SOURCE)    # the folder of the server.py that runs, as Strata's own start scripts do (cd /d <control>)
 
-    kwargs = dict(cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT)
-    if item.kind == "profile":
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    kwargs = dict(cwd=run_cwd, stdout=log, stderr=subprocess.STDOUT, env=env)
+    if item.kind in ("profile", "shape"):
         # your profile is the configuration: no saved Strata tuning is put on top (server.py apply_saved_tuning)
-        env = os.environ.copy()
         env["STRATA_NO_PRESET"] = "1"
-        kwargs["env"] = env
-    if item.family == 'deepseek41':
-        import deepseek_settings as ds
-        try:
-            ds.validate_copy_config(item.cfg)
-        except ValueError as error:
-            log.close()
-            append_log('Incompatible engine configuration: ' + str(error))
-            return None
-        budget = ds.flag_value(ds.effective(item.cfg), '--expert-copy-gb')
-        if budget is not None and budget != 'auto':
-            if not getattr(item, '_copy_budget_session_confirmed', False):
-                log.close()
-                append_log('Manual Copy Budget not armed: use Performance > Load & Start and confirm risk.')
-                return None
-            item._copy_budget_session_confirmed = False
-            env = os.environ.copy()
-            env['DS4_MANUAL_COPY_SESSION'] = '1'  # child only; never saved to JSON or system environment
-            kwargs['env'] = env
 
     kwargs["stdin"] = subprocess.DEVNULL
     if os.name == "nt":
@@ -1398,9 +1452,21 @@ def stop_owned():
     except Exception:
         same = False
     if not same:
-        append_log('Nothing stopped: TUI process identity is absent or stale; '
-                   'a server owned by official Strata is left running. Use its owner to stop it.')
-        runtime_clear()
+        # Not started by this TUI (e.g. by strata launch or the official app):
+        # ask who owns it and whether to stop it anyway.
+        owner = describe_owner(pid)
+        yes = confirm_text(
+            "Stop a foreign Strata?",
+            f"Port {port} is serving '{h.get('model') if (h := health(port)) else expected or 'Strata'}', "
+            f"which this TUI did not start.\n\nPID {pid}  owner: {owner}\n\n"
+            "Only stop it if you are sure. The owner app may not notice and restart it.",
+        )
+        if not yes:
+            append_log(f"Left the foreign Strata on :{port} running (owner: {owner}).")
+            runtime_clear()
+            return
+        append_log(f"Stopping the foreign Strata on :{port} (owner: {owner}, confirmed by user)…")
+        stop_foreign(pid, port, expected)
         return
     h = health(port)
 
@@ -1442,6 +1508,45 @@ def stop_owned():
         append_log(f"Stop failed: {e}")
 
 
+def describe_owner(pid: int) -> str:
+    """Best-effort 'who started this' for the stop-foreign prompt: the parent chain names."""
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        names = [p.name()]
+        parent = p.parent()
+        while parent is not None and len(names) < 4:
+            names.append(parent.name())
+            parent = parent.parent()
+        return " <- ".join(names)
+    except Exception:
+        return "unknown"
+
+
+def stop_foreign(pid: int, port: int, expected: str | None):
+    """Stop a Strata this TUI did not start, after the user confirmed."""
+    try:
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(["taskkill", "/PID", str(pid), "/T"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=12, creationflags=flags)
+            time.sleep(1.5)
+            if health(port):
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=12, creationflags=flags)
+        else:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(1.5)
+            if health(port):
+                os.kill(pid, signal.SIGKILL)
+        runtime_clear()
+        append_log(f"Stopped the foreign Strata on :{port} (was {expected or 'Strata'}).")
+    except Exception as e:
+        append_log(f"Stop failed: {e}")
+
+
 def stop_in_background() -> threading.Thread:
     append_log(f"\n--- STOP REQUEST {time.strftime('%Y-%m-%d %H:%M:%S')} ---")
 
@@ -1465,19 +1570,21 @@ class LogView:
     """Tails several files at once, remembering each file's position, so the
     page only repaints when there actually is new output."""
 
-    def __init__(self, sources):
+    def __init__(self, sources, max_lines=600):
         self.sources = [Path(s) for s in sources]
         self.pos = {}
+        self.partial = {}
         for s in self.sources:
             try:
                 self.pos[s] = s.stat().st_size
             except OSError:
                 self.pos[s] = 0
-        self.lines: deque[str] = deque(maxlen=600)
+        self.lines: deque[str] = deque(maxlen=max_lines)
+        self.line_count = 0
 
-    def read(self) -> bool:
-        """Append any new output; True when something changed."""
-        new = False
+    def read(self) -> list[str]:
+        """Return complete new lines, retaining any unfinished line for the next read."""
+        new = []
         for s in self.sources:
             try:
                 size = s.stat().st_size
@@ -1486,26 +1593,30 @@ class LogView:
             start = self.pos.get(s, 0)
             if size < start:
                 start = 0                      # the file was replaced or truncated
+                self.partial.pop(s, None)
             if size <= start:
                 continue
             try:
                 with open(s, "rb") as f:
                     f.seek(start)
-                    raw = f.read(size - start).decode("utf-8", errors="replace")
+                    raw = f.read(size - start)
             except OSError:
                 continue
-            self.pos[s] = size
-            for line in raw.splitlines():
-                line = ANSI_RE.sub("", line).rstrip()
+            self.pos[s] = start + len(raw)
+            complete = (self.partial.get(s, b"") + raw).split(b"\n")
+            self.partial[s] = complete.pop()
+            for data in complete:
+                line = ANSI_RE.sub("", data.decode("utf-8", errors="replace")).rstrip()
+                line = "".join(c for c in line if c.isprintable() or c == "\t").expandtabs(4)
                 if line:
-                    self.lines.append(line)
-            new = True
+                    self.note(line)
+                    new.append(line)
         return new
 
     def note(self, text: str):
-        """Insert one synthesized line into the visible log (page-local, never
-        written to the file) - e.g. the MODEL READY banner."""
+        """Append one visible line and keep its position stable as old lines age out."""
         self.lines.append(text)
+        self.line_count += 1
 
 
 def clip_line(s: str, width: int) -> str:
@@ -1545,16 +1656,17 @@ def _status_text(state, spinner: str | None, width: int) -> str:
     kind, label, port, extra = state
     label = _short(label, 48)
     extra = _short(extra, 32) if extra else ""
+    spin = f" · {spinner}" if spinner else ""
     if kind == "LOADING":
         where = f" · {extra}" if extra else (f" · :{port}" if port else "")
-        return f"LOADING · {label}{where} · {spinner}"
+        return f"LOADING · {label}{where}{spin}"
     if kind == "RUNNING":
         return f"RUNNING · {label} · :{port} · READY"
     if kind == "PREPARING":
         where = f" · {extra}" if extra else ""
-        return f"PREPARING · {label}{where} · {spinner}"
+        return f"PREPARING · {label}{where}{spin}"
     if kind == "STOPPING":
-        return f"STOPPING · {label} · {spinner}"
+        return f"STOPPING · {label}{spin}"
     if kind == "STOPPED":
         return f"STOPPED · {label}"
     if kind == "PREPARED":
@@ -1617,10 +1729,23 @@ def build_log_frame(state, lines, tick: int, busy: bool, hint: str | None,
     return "\n".join(out) + "\n"
 
 
+def paint_log_rows(rows: list[str], previous: list[str] | None) -> None:
+    """Update only changed rows of the pinned log page."""
+    if previous is None:
+        request_clear()
+        paint("\n".join(rows) + "\n")
+        return
+    changes = [f"\x1b[{index};1H{row}\x1b[K"
+               for index, (before, row) in enumerate(zip(previous, rows), 1) if before != row]
+    if changes:
+        sys.stdout.write("".join(changes) + f"\x1b[{len(rows) + 1};1H")
+        sys.stdout.flush()
+
+
 def log_page(kind: str, label: str = "", port=None, extra: str = "",
              sources=(LOG_FILE,), active=None, finished=None,
              record_finished: bool = True, banner: str | None = None,
-             hint: str | None = None):
+             hint: str | None = None, scroll: bool = False, header=()):
     """Operation log page: fixed status bar on top, log tail in the middle,
     one dim key hint at the bottom.
 
@@ -1632,10 +1757,11 @@ def log_page(kind: str, label: str = "", port=None, extra: str = "",
     state, or None to keep waiting (e.g. a setup phase handing over to serve).
     `banner` is shown once in the log when the state turns RUNNING; `hint` is
     one dim line shown while active.  B / Esc returns; C / M open Chat /
-    Monitor once the model is RUNNING.
+    Monitor once the model is RUNNING. With scroll enabled, a browsable log
+    viewport follows new lines beneath a fixed header, including after startup.
     """
     request_clear()
-    view = LogView(sources)
+    view = LogView(sources, max_lines=4000 if scroll else 600)
     state = (kind, label, port, extra)
     width = max(60, min(150, shutil.get_terminal_size((120, 40)).columns - 2))
     tick = 0
@@ -1645,6 +1771,10 @@ def log_page(kind: str, label: str = "", port=None, extra: str = "",
     last_spinner = None
     force = True
     banner_done = False
+    pinned_rows = None
+    last_size = None
+    last_metrics = ""
+    top_line = None
 
     while True:
         if active is not None and not active():
@@ -1662,17 +1792,44 @@ def log_page(kind: str, label: str = "", port=None, extra: str = "",
                 active = None                        # a final state: done
             # else: a phase ended but the operation continues (setup -> serve)
 
-        changed = view.read()
+        new_lines = view.read()
         if state[0] == "RUNNING" and banner and not banner_done:
             view.note(banner)
+            new_lines.append(banner)
             banner_done = True
         tick += 1
         busy = active is not None
         spinner = SPINNER[tick % len(SPINNER)] if busy else None
-        lines_snap = list(view.lines)
+        lines_snap = list(view.lines) if not scroll else None
 
-        if (busy and not changed and not force and state == last_state
-                and lines_snap == last_lines):
+        if scroll:
+            size = shutil.get_terminal_size((120, 40))
+            live = LIVE.get() if state[0] == "RUNNING" and LIVE is not None else None
+            metrics = live[2] if live and live[0] == state[2] else ""
+            if force or size != last_size or new_lines or state != last_state or metrics != last_metrics:
+                columns = max(1, size.columns - 1)
+                height = max(1, size.lines - 1)
+                color = STATUS_STYLE.get(state[0], "")
+                head = [BOLD + "STRATA" + RESET, color + _status_text(state, None, columns) + RESET,
+                        "  " + CYAN + metrics + RESET if metrics else "",
+                        *header, DIM + "─" * columns + RESET][:max(0, height - 3)]
+                capacity = max(1, height - len(head) - 2)
+                oldest = view.line_count - len(view.lines)
+                tail = max(oldest, view.line_count - capacity)
+                start = tail if top_line is None else max(oldest, min(top_line, tail))
+                visible = list(view.lines)[start - oldest:start - oldest + capacity]
+                if not visible:
+                    visible = [DIM + "(no log output yet)" + RESET]
+                follow = "[End] Follow latest" if top_line is not None else "Following latest"
+                foot = [DIM + "[↑/↓] Scroll  [PgUp/PgDn] Page  [Esc] Back" + RESET,
+                        DIM + f"{follow}   [C] Chat   [M] Monitor" + RESET]
+                rows = [cell_clip(line, columns) for line in
+                        (head + visible + [""] * (capacity - len(visible)) + foot)[:height]]
+                paint_log_rows(rows, pinned_rows if size == last_size else None)
+                pinned_rows = rows
+                last_size, last_state, force = size, state, False
+                last_metrics = metrics
+        elif busy and not new_lines and not force and state == last_state and lines_snap == last_lines:
             # only the spinner moves: rewrite just the one status line
             if spinner != last_spinner:
                 color = STATUS_STYLE.get(state[0], "")
@@ -1694,11 +1851,17 @@ def log_page(kind: str, label: str = "", port=None, extra: str = "",
                 last_spinner = spinner
                 force = False
 
-        key = (read_key(SPINNER_SECONDS if busy else None) or "").lower()
+        timeout = (0.5 if scroll else SPINNER_SECONDS) if busy or (scroll and state[0] == "RUNNING") else None
+        key = (read_key(timeout) or "").lower()
         if key in ("b", "esc"):
             request_clear()                     # the menu clears once on return
             return
-        if key == "r":
+        if scroll and key in ("up", "down", "pgup", "pgdn", "home", "end"):
+            target = {"up": start - 1, "down": start + 1, "pgup": start - capacity,
+                      "pgdn": start + capacity, "home": oldest, "end": tail}[key]
+            top_line = None if target >= tail else max(oldest, target)
+            force = True
+        elif key == "r":
             force = True
         elif key == "c" and state[0] == "RUNNING" and state[2]:
             webbrowser.open(f"http://127.0.0.1:{state[2]}/#chat")
@@ -1753,7 +1916,25 @@ def drafter_lines(items: list[Item], pos: int, live) -> list[str]:
     cur = items[pos] if 0 <= pos < len(items) else None
     if cur is not None and cur.kind == "profile":
         out.append(_label("Drafter (profile):", drafter_text(cur.profile)))
+    elif cur is not None and cur.kind == "shape" and cur.cfg and _shape.shape_of(cur.cfg) == "q4_lite":
+        mtp = cur.cfg.get(_shape.Q4_MTP_KEY)        # Qwen4: the draft layer is the MTP sidecar key, "drafting" stays off
+        out.append(_label("Drafter (profile):", f"MTP {cur.cfg.get(_shape.Q4_MTP_MODE_KEY) or 'auto'} · {Path(mtp).name}"
+                          if mtp else "no MTP (off)"))
+    elif cur is not None and cur.kind == "shape" and cur.cfg:
+        out.append(_label("Drafter (profile):", str(cur.cfg.get("drafting") or "engine default")))
     return out
+
+
+def model_header(items: list[Item], pos: int, model_root: Path, live=None) -> list[str]:
+    lines = drafter_lines(items, pos, live)
+    selected = items[pos] if 0 <= pos < len(items) else None
+    if selected is not None and selected.kind == "profile" and selected.profile:
+        lines.extend(env_menu_lines(official_info(selected.profile)))
+        lines.extend(close_retry_lines(selected.profile))
+    elif selected is not None and selected.kind in ("shape", "shape_model") and selected.cfg:
+        lines.extend(shape_header_lines(selected))
+    lines.append(_label("Model folder:", str(model_root)))
+    return [DIM + line + RESET for line in lines]
 
 
 def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count: int,
@@ -1781,22 +1962,17 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
         lines.append(CYAN + "  " + notice + RESET)
 
     lines.append("")
-    for line in drafter_lines(items, pos, live):
-        lines.append(DIM + line + RESET)
-    selected = items[pos] if 0 <= pos < len(items) else None
-    if selected is not None and selected.kind == "profile" and selected.profile:
-        for line in env_menu_lines(official_info(selected.profile)) + close_retry_lines(selected.profile):
-            lines.append(DIM + line + RESET)
-    lines.append(DIM + _label("Model folder:", str(model_root)) + RESET)
+    lines.extend(model_header(items, pos, model_root, live))
     lines.append("")
 
     if not items:
-        lines.append("  No installed Strata configs or supported GGUF models found.")
+        lines.append("  No downloaded models or saved profiles found.")
     else:
         for i, item in enumerate(items):
             mark = ">" if i == pos else " "
             col = status_color(item.status)
-            source = {'profile': 'PROFILE', 'config': 'CONFIG', 'gguf': 'GGUF', 'pack': 'PACK',
+            source = {'profile': 'PROFILE', 'shape': 'PROFILE', 'config': 'MODEL', 'gguf': 'MODEL', 'pack': 'MODEL',
+                      'shape_model': 'MODEL',
                       'auxiliary': 'AUX'}.get(item.kind, item.kind.upper())
             refusal = ""
             if item.kind == "profile" and item.profile:
@@ -1823,7 +1999,8 @@ def render_menu(items: list[Item], pos: int, model_root: Path, unsupported_count
         lines.append(DIM + f"  {unsupported_count} non-launchable item(s) {state} · press U to toggle" + RESET)
 
     lines.append("")
-    lines.append("↑/↓ Select   Enter Profile/Start/Prepare   E Settings   N Rename profile   Del Delete profile   R Refresh   X Stop   C Chat   M Monitor   B Benchmark   F Folder   U Unsupported   Q Quit")
+    lines.append("↑/↓ Select   Enter Open/Prepare   L Launch profile   N Rename   Del Delete profile   R Refresh")
+    lines.append("X Stop   C Chat   M Monitor   F Folder   U Unsupported   Q Quit")
     frame = "\n".join(lines) + "\n"
     if frame == _LAST_MENU and not CLEAR_NEXT:
         return False
@@ -1874,212 +2051,26 @@ def ctx_label(ctx) -> str:
     return "?"
 
 
-def choose_context_frame(pos: int) -> str:
-    names = [name for _t, name in CONTEXT_CHOICES] + ["Custom"]
-    lines = [BOLD + "CONTEXT" + RESET, ""]
-    lines += [("> " if i == pos else "  ") + name for i, name in enumerate(names)]
-    lines += ["", DIM + "↑/↓ Select   Enter Choose   Esc Back" + RESET]
-    return "\n".join(lines) + "\n"
 
 
-def prompt_context(current: int | None) -> int | None:
-    """Custom context as an integer.  No clamping: the value is passed through
-    to the current setup.py exactly as typed (Esc / empty keeps the value)."""
-    while True:
-        full_clear()
-        print(BOLD + "CUSTOM CONTEXT" + RESET)
-        print()
-        raw = input(f"Context tokens [{current}]: ").strip()
-        request_clear()
-        if not raw:
-            return current
-        try:
-            v = int(raw)
-        except ValueError:
-            v = None
-        if v is None or v <= 0:
-            print(RED + f"{raw!r} is not a positive integer." + RESET)
-            print(DIM + "Press any key to try again, or B / Esc to keep the current value." + RESET)
-            if (read_key() or "").lower() in ("b", "esc"):
-                return current
-            continue
-        return v
 
 
-def choose_context_page(current: int | None) -> int | None:
-    """Context chooser; returns the chosen token count or None on Esc."""
-    pos = len(CONTEXT_CHOICES)                  # Custom, the fallback
-    if isinstance(current, int):
-        for i, (tokens, _name) in enumerate(CONTEXT_CHOICES):
-            if tokens == current:
-                pos = i
-                break
-    count = len(CONTEXT_CHOICES) + 1
-    while True:
-        paint(choose_context_frame(pos))
-        key = (read_key() or "").lower()
-        if key == "up":
-            pos = (pos - 1) % count
-        elif key == "down":
-            pos = (pos + 1) % count
-        elif key in ("esc", "b"):
-            return None
-        elif key == "enter":
-            if pos < len(CONTEXT_CHOICES):
-                return CONTEXT_CHOICES[pos][0]
-            return prompt_context(current)
 
 
-def choose_vision_frame(pos: int) -> str:
-    names = list(VISION_FLAGS)
-    lines = [BOLD + "VISION" + RESET, ""]
-    lines += [("> " if i == pos else "  ") + name for i, name in enumerate(names)]
-    lines += ["", DIM + "↑/↓ Select   Enter Choose   Esc Back" + RESET]
-    return "\n".join(lines) + "\n"
 
 
-def choose_vision_page(current: str) -> str | None:
-    """Vision chooser; returns Off / Auto / GPU / CPU or None on Esc."""
-    names = list(VISION_FLAGS)
-    pos = names.index(current) if current in names else 0
-    while True:
-        paint(choose_vision_frame(pos))
-        key = (read_key() or "").lower()
-        if key == "up":
-            pos = (pos - 1) % len(names)
-        elif key == "down":
-            pos = (pos + 1) % len(names)
-        elif key in ("esc", "b"):
-            return None
-        elif key == "enter":
-            return names[pos]
 
 
-def load_options_frame(item, ctx, vision, reserve, kv_vram, estimate, pos: int) -> str:
-    """The single pre-load configuration screen.  Context and estimate are read-only."""
-    est_text = _vram.format_estimate(estimate)
-    if estimate is None:
-        est_text = DIM + est_text + RESET
-    rows = [
-        ("TOTAL CONTEXT", f"{ctx:>10,}"),
-        ("Vision", vision),
-        ("VRAM reserve", f"[ {reserve:>6,} ] MiB"),
-        ("KV in VRAM", f"[ {kv_vram:>7,} ]"),
-        ("KV in RAM", f"[ {_vram.kv_ram(ctx, kv_vram):>7,} ]"),
-        ("Estimated experts", est_text),
-    ]
-    lines = [BOLD + "STRATA — LOAD MODEL" + RESET, "",
-             DIM + _short(item.title, 60) + RESET, ""]
-    for i, (name, value) in enumerate(rows):
-        if i == 2:
-            lines.append("")
-        lines.append(("> " if pos == i else "  ") + f"{name:<21} {value}")
-    lines.append("")
-    for i, action in enumerate(("Load", "Back"), start=len(rows)):
-        lines.append(("> " if pos == i else "  ") + action)
-    lines += ["", DIM + "↑/↓ Select   Enter Edit/Confirm   Esc Back" + RESET]
-    return "\n".join(lines) + "\n"
 
 
-def load_options_page(item, ctx, vision, reserve, kv_vram, calibration) -> tuple:
-    """Edit temporary settings; context is the sum of editable KV allocations."""
-    row_count = 8
-    pos = 0
-    kv_ram = _vram.kv_ram(ctx, kv_vram)
-    kv_format = _vram.model_kv_format(item.cfg or {})
-    while True:
-        ctx = _vram.kv_total(kv_vram, kv_ram)
-        estimate = _vram.estimate_experts(ctx, kv_vram, reserve, kv_format, calibration)
-        paint(load_options_frame(item, ctx, vision, reserve, kv_vram, estimate, pos))
-        key = (read_key() or "").lower()
-        if key == "up":
-            pos = (pos - 1) % row_count
-        elif key == "down":
-            pos = (pos + 1) % row_count
-        elif key in ("esc", "b"):
-            return ("back", vision, reserve, kv_vram, ctx)
-        elif key == "enter":
-            if pos == 1:
-                new = choose_vision_page(vision)
-                if new is not None:
-                    vision = new
-            elif pos == 2:
-                new = _vram_prompt_int("VRAM RESERVE (MiB)", reserve, "MiB",
-                                       _vram.validate_reserve_mib)
-                if new is not None:
-                    reserve = new
-            elif pos == 3:
-                new = _vram_prompt_int("KV IN VRAM (tokens)", kv_vram, "",
-                                       _vram.validate_kv_vram)
-                if new is not None:
-                    kv_vram = new
-                    ctx = _vram.kv_total(kv_vram, kv_ram)
-            elif pos == 4:
-                new = _vram_prompt_int("KV IN RAM (tokens)", kv_ram, "",
-                                       _vram.validate_kv_ram)
-                if new is not None:
-                    kv_ram = new
-                    ctx = _vram.kv_total(kv_vram, kv_ram)
-            elif pos == 6:
-                return ("load", vision, reserve, kv_vram, ctx)
-            elif pos == 7:
-                return ("back", vision, reserve, kv_vram, ctx)
 
 
-def build_load_plan(item, ctx, vision, current_ctx, current_vision):
-    """The load plan.  None = start the existing config directly (nothing
-    changed).  Otherwise the CURRENT official setup.py command that applies the new
-    context / vision first - setup.py keeps the finished pack, so it updates
-    the config instead of rebuilding the model.  A custom build (variant) is NEVER
-    re-prepared through the canonical slot: its settings are applied to its own
-    config file directly (manager_identity --apply-settings), so the variant
-    stays a separate model and official Strata is never patched."""
-    if ctx == current_ctx and vision == current_vision:
-        return None
-    if item.variant:
-        return _variant_settings_cmd(item, ctx, vision)
-    src = config_source_gguf(item.cfg or {})
-    if src is None:
-        return None                        # cannot re-run setup.py without the source
-    return [normal_python(), str(ROOT / "setup.py"),
-            "--family", item.family,
-            "--model", item.model,
-            "--gguf-dir", str(src),
-            "--context", str(ctx),
-            "--vision", VISION_FLAGS.get(vision, "no"),
-            "--no-start", "--yes"]
 
 
-def _variant_settings_cmd(item, ctx, vision) -> list[str]:
-    """A custom build's settings change: edit its OWN config file directly (external
-    helper), keeping the variant's separate identity (its model_name/aliases/pack)
-    - official setup.py would write the canonical slot instead, which this must never do."""
-    cmd = [normal_python(), str(TUI_DIR / "manager_identity.py"), "--apply-settings",
-           "--root", str(ROOT), "--config", item.path.name]
-    if item.cfg is not None:
-        cmd += ["--save-backup"]
-    if ctx:
-        cmd += ["--context", str(ctx)]
-    cmd += ["--vision", str(VISION_FLAGS.get(vision, "no"))]
-    return cmd
 
 
-def build_vram_settings_cmd(item, cfg, kv_vram, reserve, context=None) -> list[str]:
-    """Build the final residency/reserve edit after context setup has completed."""
-    kv_arg, reserve_arg = _vram.effective_args(cfg, kv_vram, reserve, context=context)
-    cmd = [normal_python(), str(TUI_DIR / "manager_identity.py"),
-           "--apply-settings", "--root", str(ROOT), "--config", item.path.name,
-           "--kv-resident", str(kv_arg),
-           "--vram-reserve-mib", str(reserve_arg)]
-    return cmd
 
 
-def load_extra(ctx, vision) -> str:
-    bits = []
-    if ctx:
-        bits.append(f"{ctx // 1024}K")
-    bits.append(f"Vision {vision}")
-    return " · ".join(bits)
 
 
 class LoadRunner:
@@ -2161,7 +2152,7 @@ def cell_clip(text: str, width: int) -> str:
     return ''.join(out) + '…' + (RESET if '\x1b' in text else '')
 
 
-def deepseek_input(prompt, max_len=64):
+def text_input(prompt, max_len=64):
     """Small raw-key editor so Esc cancels without waiting for Enter on Windows."""
     if not sys.stdin.isatty():
         try:
@@ -2185,8 +2176,32 @@ def deepseek_input(prompt, max_len=64):
             value += key
 
 
-def deepseek_confirm(title, text):
+def _stdin_is_console() -> bool:
+    """True when stdin is an interactive console/terminal.  On Windows the NUL device (stdin=DEVNULL) also reports
+    isatty(), so a console is confirmed with GetConsoleMode; if that check itself fails, assume a console as before."""
+    stdin = sys.stdin
+    if stdin is None or not stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_uint()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(stdin.fileno()), ctypes.byref(mode)))
+    except Exception:
+        return True
+
+
+def confirm_text(title, text):
     """A small yes/no frame; Enter confirms the first choice, Esc/B keeps editing."""
+    if not _stdin_is_console():
+        # No interactive console (redirected stdin, tests): msvcrt.getwch() would wait on the console forever.
+        # Read one line like text_input(); only an explicit y/yes confirms, end of input means No.
+        try:
+            return input(f"{title} [y/N] ").strip().lower() in ('y', 'yes')
+        except (EOFError, KeyboardInterrupt):
+            return False
     width = max(1, shutil.get_terminal_size((120, 40)).columns - 2)
     import textwrap
     pos = 0
@@ -2207,479 +2222,13 @@ def deepseek_confirm(title, text):
             return False
 
 
-def deepseek_edit_field(args, changes, label, flag, ds, width):
-    """One option's value editor.  Esc discards ALL pending edits; blank keeps the current
-    value.  Returns 'discard' on Esc (whole page abandoned), otherwise None."""
-    import textwrap
-    error = ''
-    while True:
-        current = changes.get(flag, ds.current_value(args, flag))
-        lines = [BOLD + label.upper() + RESET, '']
-        lines += textwrap.wrap(ds.HELP[flag], width)
-        lines += textwrap.wrap(error, width) if error else ['']
-        lines += textwrap.wrap('Blank = keep current; cancel = return. auto = omit the flag '
-                               '(only --dspark and --mmap-experts take the literal auto).', width)
-        paint('\n'.join(cell_clip(line, width) for line in lines) + '\n')
-        raw = deepseek_input('Value [' + ds.display_value(flag, current) + ']: ')
-        request_clear()
-        if raw is None:
-            return 'discard'
-        raw = raw.strip()
-        if not raw or raw.lower() == 'cancel':
-            return None
-        try:
-            value = ds.parse_value(flag, raw)
-        except ValueError as exc:
-            error = 'Invalid: ' + str(exc)
-            continue
-        if value == ds.current_value(args, flag):
-            changes.pop(flag, None)
-        else:
-            changes[flag] = value
-        return None
-
-
-def deepseek_save(item, changes, ds):
-    """Write the pending edits with a verified backup, mark Restart Required and never
-    restart.  Refuses to touch a foreign model serving the config's port."""
-    cfg = item.cfg or {}
-    port = cfg_port(cfg)
-    live = health(port)
-    if live and live.get('model') not in (None, cfg.get('model_name')):
-        return False, RED + f"ERROR: :{port} is serving {live.get('model')}; nothing saved" + RESET
-    if not changes and not cfg.get('tui_deepseek_reload_required'):
-        return True, 'Nothing changed since the last save.'
-    try:
-        new_cfg, _updated = ds.persist(item, changes, running=True)
-    except (OSError, ValueError, TypeError) as exc:
-        return False, RED + 'Save failed: ' + str(exc) + RESET
-    item.cfg = new_cfg
-    return True, 'Saved. Restart Required until the engine reloads — nothing was restarted.'
-
-
-def deepseek_load_options_page(item):
-    """DeepSeek Performance settings screen.  Every option shows the effective value;
-    Auto means the flag is omitted (the engine's own default).  Actions: Save (marks
-    Restart Required, never restarts), Load & Start (returns the pending changes so the
-    caller starts the engine), Reset to Default, Reload Configuration, Back.  Unsaved
-    edits are never silently dropped: Esc and Back ask first."""
-    import deepseek_settings as ds
-    cfg = item.cfg or {}
-    args = ds.effective(cfg)
-    changes = {}
-    notice = ''
-    pos = 0
-    actions = ['Save', 'Load & Start', 'Reset to Default', 'Reload Configuration', 'Back']
-    fields = ds.fields_for_config(cfg)
-    while True:
-        width = max(1, shutil.get_terminal_size((120, 40)).columns - 2)
-        status = (RED + BOLD + '● Restart Required' + RESET if cfg.get('tui_deepseek_reload_required')
-                  else YELLOW + '● Unsaved changes' + RESET if changes
-                  else GREEN + '● Saved' + RESET)
-        lines = [BOLD + 'STRATA — DEEPSEEK PERFORMANCE' + RESET, '', item.title,
-                 '  Engine: ' + str(cfg.get('exe') or '') + '   ' + status,
-                 '', BOLD + '  Performance settings' + RESET]
-        for i, (label, flag) in enumerate(fields):
-            if i == len(ds.PERFORMANCE):
-                lines += ['', BOLD + '  Advanced' + RESET]
-            value = changes.get(flag, ds.current_value(args, flag))
-            lines.append(('> ' if pos == i else '  ') + label + ': ' + ds.display_value(flag, value))
-        lines += ['', BOLD + '  Actions' + RESET]
-        for i, label in enumerate(actions, len(fields)):
-            lines.append(('> ' if pos == i else '  ') + label)
-        if notice:
-            lines += ['', CYAN + notice + RESET]
-        lines += ['', '←/→ choices · Enter edit/confirm · ↑/↓ select · Esc Back',
-                  'Save marks Restart Required and never restarts; edits are pending until saved.']
-        paint('\n'.join(cell_clip(line, width) for line in lines) + '\n')
-        key = (read_key() or '').lower()
-        total = len(fields) + len(actions)
-        if key in ('up', 'down'):
-            pos = (pos + (1 if key == 'down' else -1)) % total
-            notice = ''
-        elif key in ('left', 'right') and pos < len(fields):
-            label, flag = fields[pos]
-            if flag in ds.ENUMS:                  # dropdown-style cycling for the choices
-                base = ds.current_value(args, flag)
-                choices = ds.ENUMS[flag]
-                index = choices.index(changes.get(flag, base)) if changes.get(flag, base) in choices else 0
-                index = (index + (1 if key == 'right' else -1)) % len(choices)
-                value = choices[index]
-                if value == base:
-                    changes.pop(flag, None)
-                else:
-                    changes[flag] = value
-                notice = ''
-        elif key in ('esc', 'b'):
-            if changes and not deepseek_confirm('DISCARD EDITS',
-                    'There are unsaved changes. Discard them all and leave the settings?'):
-                continue
-            return None
-        elif key == 'enter':
-            if pos < len(fields):
-                label, flag = fields[pos]
-                if deepseek_edit_field(args, changes, label, flag, ds, width) == 'discard':
-                    return None
-                notice = ''
-                continue
-            action = actions[pos - len(fields)]
-            if action == 'Back':
-                if changes and not deepseek_confirm('DISCARD EDITS',
-                        'There are unsaved changes. Discard them all and leave the settings?'):
-                    continue
-                return None
-            if action == 'Save':
-                saved, notice = deepseek_save(item, changes, ds)
-                if saved:
-                    cfg = item.cfg
-                    args = ds.effective(cfg)
-                    changes = {}
-            elif action == 'Load & Start':
-                try:
-                    pending = ds.edited_config(cfg, changes)
-                    ds.validate_copy_config(pending)
-                    budget = ds.flag_value(ds.effective(pending), '--expert-copy-gb')
-                    if budget is not None and budget != 'auto' and not deepseek_confirm(
-                            'HIGH MEMORY RISK', 'Manual expert copies can exhaust RAM and freeze Windows. '
-                            'Start this experiment now? No boot/autostart is configured.'):
-                        continue
-                except (ValueError, OSError) as error:
-                    notice = str(error)
-                    continue
-                item._copy_budget_session_confirmed = budget is not None and budget != 'auto'
-                return changes
-            elif action == 'Reset to Default':
-                changes = {flag: ds.default_option(flag) for _, flag in fields}
-                notice = 'All options set to their engine defaults — Save to apply.'
-            elif action == 'Reload Configuration':
-                if changes and not deepseek_confirm('DISCARD EDITS',
-                        'Discard unsaved changes and reload the saved configuration from disk?'):
-                    continue
-                cfg = read_json(item.path)
-                item.cfg = cfg
-                args = ds.effective(cfg)
-                changes = {}
-                notice = 'Configuration reloaded from disk.'
 
 
 
-def benchmark_detail(item, record):
-    import deepseek_bench as bench
-    offset = 0
-    notice = ''
-    while True:
-        height = max(6, shutil.get_terminal_size((120, 40)).lines - 8)
-        import textwrap
-        width = max(30, shutil.get_terminal_size((120, 40)).columns - 2)
-        lines = [part for line in bench.detail_lines(record)
-                 for part in (textwrap.wrap(line, width=width, replace_whitespace=False) or [''])]
-        offset = max(0, min(offset, max(0, len(lines) - height)))
-        paint('\n'.join([BOLD + 'STRATA — SNAPSHOT DETAILS' + RESET, ''] +
-                        lines[offset:offset + height] + ['', notice,
-                        '↑/↓ Scroll · R Restore Configuration · D Delete Snapshot · B/Esc Back']) + '\n')
-        key = (read_key() or '').lower()
-        if key in ('esc', 'b'):
-            return
-        if key in ('up', 'down'):
-            offset += 1 if key == 'down' else -1
-        elif key == 'r' and deepseek_confirm('RESTORE CONFIGURATION',
-                'Restore verified performance launch parameters? Current JSON will be backed up. No engine restart.'):
-            try:
-                paths = bench.restore_result(item, record)
-                notice = 'Restored; Restart Required (not restarted). Backup: ' + str(Path(item.path).parent / '.deepseek-backups')
-            except Exception as error:
-                notice = str(error)
-        elif key == 'd' and deepseek_confirm('DELETE SNAPSHOT', 'Delete this snapshot from History? Original data remains archived in JSONL.'):
-            try:
-                bench.delete_result(record)
-                return
-            except OSError as error:
-                notice = str(error)
 
 
-def benchmark_page(item):
-    """DeepSeek benchmark screen.  Reads the engine's own logged numbers (decode/prefill
-    tok/s, expert-cache store statistics, VRAM placement), samples the engine's RAM, shows
-    the configuration under test, and keeps a saved history for comparison.  Everything is
-    manual: nothing runs, restarts or writes to the engine here."""
-    import deepseek_settings as ds
-    import deepseek_bench as bench
-    cfg = item.cfg or {}
-    log = Path(cfg.get('log') or '')
-    notice = ''
-    pos = 0
-    actions = ['Snapshot & Save Result', 'Refresh Stats', 'Back']
-    while True:
-        stats = bench.parse_log(log) if log.is_file() else {}
-        cfg = item.cfg or {}
-        memory = bench.memory_snapshot(cfg)
-        results = bench.visible_results()
-        pos = min(pos, len(actions) + len(results) - 1)
-        best = bench.best_decode(results)
-        width = max(60, min(150, shutil.get_terminal_size((120, 40)).columns - 2))
-        lines = [BOLD + 'STRATA — DEEPSEEK BENCHMARK' + RESET, '', item.title,
-                 '  Engine: ' + bench.engine_version(cfg) + '   log: ' + (log.name if log else '—'),
-                 '', BOLD + '  Current run (from the engine log)' + RESET]
-        decode = stats.get('decode_tok_s')
-        prefill = stats.get('prefill_tok_s')
-        lines.append('  Decode          ' +
-                     (f'{decode:>8.2f} tok/s' if isinstance(decode, (int, float)) else '—'))
-        lines.append('  Prefill         ' +
-                     (f'{prefill:>8.1f} tok/s' if isinstance(prefill, (int, float)) else '—'))
-        lines.extend(bench.memory_lines(memory))
-        vram_used = None
-        if 'vram_weights_gb' in stats and 'vram_experts_gb' in stats:
-            vram_used = stats['vram_weights_gb'] + stats['vram_experts_gb'] + stats.get('vram_caches_gb', 0)
-        lines.append('  VRAM used       ' +
-                     (f'{vram_used:>8.2f} GB (weights + experts + caches)' if vram_used is not None else '—'))
-        if 'vram_free_mib' in stats:
-            lines.append(f"  VRAM free       {stats['vram_free_mib']:>8d} MiB (CUDA0, after reserve)")
-        cpu = stats.get('cpu_lane_pct')
-        if cpu is not None:
-            lines.append(f"  CPU lane        {cpu:>8.1f}% of the experts")
-        if stats.get('ram_store_gb') is not None or stats.get('store'):
-            lines += ['  Expert memory store (engine reported):']
-            if stats.get('ram_store_gb') is not None:
-                store_policy = {0: 'lru', 1: 'lfu', 2: 'lfulru'}.get(stats.get('ram_store_policy'), '?')
-                lines.append(f"    RAM store: {stats.get('ram_store_slots', '?')} slots · "
-                             f"{stats['ram_store_gb']:.1f} GB cap · policy {store_policy}")
-            if 'store_warm_experts' in stats:
-                lines.append(f"    warm-up: {stats['store_warm_experts']} of the profile's hottest "
-                             f"experts ({stats['store_warm_gb']:.1f} GB)")
-            store = stats.get('store')
-            if store:
-                lines.append(f"    {store['hits_pct']:.1f}% of the CPU lane's experts were in RAM · "
-                             f"{store['read_mb_per_token']:.1f} MB read a token")
-                lines.append(f"    slots {store['slots']} of {store['slots_max']} · "
-                             f"{store['evictions']} evictions · {store['failed_reads']} failed reads")
-        lines += ['', BOLD + '  Configuration under test' + RESET]
-        launch = bench.launch_evidence(cfg.get('log'))
-        lines.extend('  ' + line for line in bench.configuration_lines(launch.get('args') or [], stats))
-        lines += ['', BOLD + '  History · L latest / D best Decode / P best Prefill · Enter Details' + RESET,
-                  '      Time Decode Prefill Context DSpark GPU Experts CPU Copy GB']
-        lines += ['  Snapshot JSON: ' + str(bench.results_path().resolve())] + bench.comparison(results)
-        if not results:
-            lines.append('  No saved results yet — Snapshot & Save Result records one.')
-        else:
-            selected = max(0, pos - len(actions))
-            first = max(0, selected - 5)
-            for index, record in enumerate(results[first:first + 6], first):
-                is_best = (isinstance(record.get('decode_tok_s'), (int, float)) and best is not None
-                           and abs(record['decode_tok_s'] - best) < 1e-9)
-                best_pf = max((r['prefill_tok_s'] for r in results if isinstance(r.get('prefill_tok_s'), (int, float))), default=None)
-                marks = ('L' if index == 0 else '-') + ('D' if is_best else '-') + ('P' if best_pf is not None and record.get('prefill_tok_s') == best_pf else '-')
-                line = marks + ' ' + bench.result_row(record, width - 6)
-                if is_best:
-                    line = GREEN + line + RESET
-                lines.append(('> ' if pos == len(actions) + index else '  ') + cell_clip(line, width))
-        lines += ['', BOLD + '  Actions' + RESET]
-        for i, label in enumerate(actions):
-            lines.append(('> ' if pos == i else '  ') + label)
-        if notice:
-            lines += ['', CYAN + notice + RESET]
-        lines += ['', 'Enter Confirm · R Refresh · B/Esc Back',
-                  'Benchmark is manual: it never runs or restarts the engine.']
-        paint('\n'.join(cell_clip(line, width) for line in lines) + '\n')
-        key = (read_key() or '').lower()
-        if key in ('up', 'down'):
-            pos = (pos + (1 if key == 'down' else -1)) % (len(actions) + len(results))
-            notice = ''
-        elif key in ('r',):
-            notice = 'Stats re-read from the engine log.'
-        elif key in ('esc', 'b'):
-            return
-        elif key == 'enter':
-            if pos >= len(actions):
-                benchmark_detail(item, results[pos - len(actions)])
-                continue
-            if pos == 0:
-                record = bench.save_result(cfg)
-                if record is None:
-                    notice = RED + 'Could not write the results file.' + RESET
-                else:
-                    decode_text = ('%.2f tok/s' % record['decode_tok_s']) \
-                        if isinstance(record.get('decode_tok_s'), (int, float)) else '—'
-                    notice = f"Saved result {record.get('ts', '')} · decode {decode_text} · " \
-                             f"prefill {record.get('prefill_tok_s') or '—'}"
-            elif pos == 1:
-                notice = 'Stats refreshed.'
-            else:
-                return
 
 
-def own_load_options_page(item) -> bool:
-    """Own engines retain their native saved settings, never Qwen KV formulas."""
-    cfg = item.cfg or {}
-    args = list(cfg.get('args') or [])
-    ctx = config_context(cfg)
-    pos = 0
-    while True:
-        lines = [BOLD + 'STRATA — LOAD MODEL' + RESET, '', item.title, '',
-                 f"  Context              {ctx:,}" if ctx else '  Context              Engine default',
-                 f"  Engine               {Path(cfg.get('exe') or '').name}",
-                 '  Memory / experts     Engine-managed',
-                 f"  Drafting             {arg_value(args, '--dspark') or arg_value(args, '--mtp') or 'Engine default'}",
-                 '', '  Saved backend settings are kept unchanged.',
-                 '  Use official Strata settings to tune this backend.', '',
-                 ('> ' if pos == 0 else '  ') + 'Load',
-                 ('> ' if pos == 1 else '  ') + 'Back', '',
-                 '↑/↓ Select   Enter Confirm   Esc Back']
-        width = max(20, shutil.get_terminal_size((120, 40)).columns - 2)
-        paint('\n'.join(cell_clip(line, width) for line in lines) + '\n')
-        key = (read_key() or '').lower()
-        if key in ('up', 'down'):
-            pos = 1 - pos
-        elif key in ('esc', 'b'):
-            return False
-        elif key == 'enter':
-            return pos == 0
-
-
-def start_via_options(item):
-    """READY + Enter: load-options page first; only 'Load' actually starts."""
-    if item.family == 'deepseek41' and (item.cfg or {}).get('arch') == 'deepseek41':
-        changes = deepseek_load_options_page(item)
-        if changes is None:
-            return
-        cfg = item.cfg or {}
-        port = cfg_port(cfg)
-        live = health(port)
-        if live and live.get('model') not in (None, cfg.get('model_name')):
-            log_page('ERROR', f":{port} is serving {live.get('model')}; nothing saved or started", port)
-            return
-        try:
-            import deepseek_settings as ds
-            item.cfg, updated = ds.persist(item, changes, running=bool(live))
-            item.context = config_context(item.cfg)
-        except (OSError, ValueError, TypeError) as exc:
-            log_page('ERROR', 'DeepSeek settings not applied: ' + str(exc), port)
-            return
-        if live:
-            if changes or item.cfg.get('tui_deepseek_reload_required'):
-                log_page('RELOAD REQUIRED', 'Settings saved for next start; not applied to the running model. '
-                         'Stop/reload using its owner (official Terminal or this TUI). Nothing was stopped.', port)
-            else:
-                log_page('RUNNING', cfg.get('model_name') or item.title, port)
-            return
-        runner = LoadRunner(item)
-        cfg = item.cfg or {}
-        log_page('LOADING', cfg.get('model_name') or item.title, port,
-                 extra=ctx_label(config_context(cfg)), sources=[LOG_FILE],
-                 active=runner.alive, finished=runner.finish,
-                 banner=f'==== MODEL READY · http://127.0.0.1:{port} ====')
-        return
-    if "models" in official_families().get(item.family, {}):
-        if not own_load_options_page(item):
-            return
-        cfg = item.cfg or {}
-        runner = LoadRunner(item)
-        port = cfg_port(cfg)
-        sources = [LOG_FILE] + ([Path(cfg['log'])] if cfg.get('log') else [])
-        log_page('LOADING', cfg.get('model_name') or item.title, port,
-                 extra=ctx_label(config_context(cfg)), sources=sources,
-                 active=runner.alive, finished=runner.finish,
-                 banner=f'==== MODEL READY · http://127.0.0.1:{port} ====')
-        return
-    cfg = item.cfg or {}
-    current_ctx = config_context(cfg)
-    current_vision = config_vision(cfg)
-    vision = current_vision or "Off"
-    reserve = _vram.model_reserve_mib(cfg)
-    allocation = initial_kv_allocation(item)
-    ctx = allocation["context"]
-    kv_vram = allocation["kv_vram"]
-    calibration = _vram.calibration_from_log(cfg.get("log") or "")
-
-    action, vision, reserve, kv_vram, ctx = load_options_page(
-        item, ctx, vision, reserve, kv_vram, calibration)
-    if action != "load":
-        return
-    kv_ram = ctx - kv_vram
-    save_kv_allocation(item, kv_vram, kv_ram)
-
-    port = cfg_port(cfg)
-    model_name = cfg.get("model_name") or item.path.stem
-    live = health(port)
-    if live:
-        actual = live.get('model') or 'unknown'
-        if actual != model_name:
-            log_page('ERROR', f':{port} is serving {actual}; {model_name} not started', port,
-                     sources=[LOG_FILE])
-        else:
-            log_page("RUNNING", model_name, port,
-                     banner=f"==== MODEL READY · http://127.0.0.1:{port} ====")
-        return
-
-    setup_cmd = build_load_plan(item, ctx, vision, current_ctx, current_vision)
-    changed = (ctx != current_ctx) or (vision != current_vision)
-    if changed and setup_cmd is None:
-        # never silently start with settings we could not apply
-        log_page("ERROR", "settings changed, but the model's GGUF folder was not found - "
-                          "nothing was changed", port, sources=[LOG_FILE])
-        return
-    current_kv_arg, current_reserve_arg = _vram.effective_args(
-        cfg, _vram.model_kv_vram(cfg, current_ctx), _vram.model_reserve_mib(cfg),
-        context=current_ctx)
-    selected_kv_arg, selected_reserve_arg = _vram.effective_args(
-        cfg, kv_vram, reserve, context=ctx)
-    vram_changed = ((selected_kv_arg, selected_reserve_arg) !=
-                    (current_kv_arg, current_reserve_arg))
-    pre_commands = []
-    if setup_cmd:
-        pre_commands.append(setup_cmd)
-    # Always apply explicit VRAM choices after setup when setup may rewrite defaults.
-    if setup_cmd or vram_changed:
-        pre_commands.append(build_vram_settings_cmd(item, cfg, kv_vram, reserve, context=ctx))
-    if pre_commands:
-        backup = _vram_backup(item.path)
-        if backup:
-            append_log(f"Load settings: timestamped backup {backup}")
-    runner = LoadRunner(item, pre_commands)
-    sources = [LOG_FILE]
-    engine_log = cfg.get("log")
-    if engine_log:
-        sources.append(Path(engine_log))
-    log_page(
-        "LOADING", model_name, port, extra=load_extra(ctx, vision),
-        sources=sources, active=runner.alive, finished=runner.finish,
-        banner=f"==== MODEL READY · http://127.0.0.1:{port} ====",
-    )
-
-
-def _vram_prompt_int(label, current, unit, ok):
-    """Full-screen numeric prompt.  Returns the new int, or None on cancel."""
-    unit_txt = (" " + unit) if unit else ""
-    while True:
-        full_clear()
-        print(BOLD + label + RESET)
-        print()
-        raw = input(f"Value [{current:,}]{unit_txt}: ").strip()
-        request_clear()
-        if not raw:
-            return None
-        try:
-            v = int(raw)
-        except ValueError:
-            v = None
-        accepted = v is not None and ok(v)
-        if not accepted:
-            print(RED + f"{raw!r} is not a valid value here." + RESET)
-            print(DIM + "Press any key to try again, or B / Esc to cancel." + RESET)
-            if (read_key() or "").lower() in ("b", "esc"):
-                return None
-            continue
-        return v
-
-
-def _vram_backup(path: Path) -> str:
-    """Timestamped backup before the first config write this session."""
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    bak = path.with_name(f"{path.stem}.vram-{stamp}.bak")
-    try:
-        shutil.copy2(path, bak)
-    except OSError:
-        return ""
-    return bak.name
 
 
 # ---------------------------------------------------------------------------
@@ -2715,8 +2264,10 @@ def run_config_for(prof: dict, engine_log: Path) -> dict:
     """The run config a profile starts from, with the environment of a start inside it: Strata's own values for the
     model, this profile's own values over them (profiles.run_config's official_env).  The profile file itself is never
     touched by this: only the run config the TUI writes for the engine gets the official layer."""
-    return _prof.run_config(prof, strata_root=ROOT, components=COMPONENTS_DIR, log_path=engine_log,
-                            official_env=official_info(prof)["official"])
+    cfg = _prof.run_config(prof, strata_root=ROOT, components=COMPONENTS_DIR, log_path=engine_log,
+                           official_env=official_info(prof)["official"])
+    cfg["cwd"] = str(SOURCE)     # the active control component, like Strata's own run configs (its "cwd"), not the launcher folder
+    return cfg
 
 
 def close_retry_lines(prof: dict) -> list[str]:
@@ -2768,7 +2319,7 @@ def profile_item(path: Path, prof: dict | None, problem: str = "") -> Item:
         cfg, missing = None, [str(e)]
     reason = ("missing " + "; ".join(missing)) if missing else \
         f"{path}  ·  {prof['drafting']}  ·  refusal vector {_prof.refusal_label(prof)}" + \
-        ("  ·  read-only (verified): E then A saves a copy" if _prof.is_protected(path) else "  ·  Del moves it to _deleted")
+        ("  ·  read-only (verified): A saves a copy from settings" if _prof.is_protected(path) else "  ·  Del moves it to _deleted")
     return Item(kind="profile", title=f"[profile] {prof['name']}", status="BROKEN" if missing or cfg is None else "READY",
                 path=run_path, cfg=cfg, reason=reason, profile_path=path, profile=prof)
 
@@ -2787,7 +2338,7 @@ def _protected_model_missing(path: Path, prof: dict | None) -> bool:
 def profile_items() -> list[Item]:
     seed_profiles()
     return [profile_item(p, prof, problem) for p, prof, problem in _prof.list_profiles(PROFILES_DIR)
-            if not _protected_model_missing(p, prof)]
+            if not _protected_model_missing(p, prof)] + shape_items()
 
 
 def write_run_config(item: Item) -> None:
@@ -2823,6 +2374,9 @@ def update_report_page(report: dict) -> bool:
 
 
 def start_profile(item: Item) -> None:
+    if item.status != "READY":
+        log_page("ERROR", item.reason, sources=[])
+        return
     prof = item.profile
     report = _upd.check(prof, strata_root=ROOT, components=COMPONENTS_DIR, state=STATE_DIR, record=False)
     if report["changed"] and not update_report_page(report):
@@ -2847,7 +2401,8 @@ def start_profile(item: Item) -> None:
     log_page("LOADING", prof["model_name"], port,
              extra=f"profile {_prof.profile_id(item.profile_path)} · refusal vector {_prof.refusal_label(prof)}",
              sources=[LOG_FILE, Path(item.cfg["log"])], active=runner.alive, finished=runner.finish,
-             banner=f"==== MODEL READY · http://127.0.0.1:{port} ====")
+             banner=f"==== MODEL READY · http://127.0.0.1:{port} ====", scroll=True,
+             header=model_header([item], 0, default_model_root()))
 
 
 def _wrap_argv(argv: list[str], width: int) -> list[str]:
@@ -2860,88 +2415,6 @@ def _wrap_argv(argv: list[str], width: int) -> list[str]:
         else:
             cur = f"{cur} {part}".strip()
     return out + ([cur] if cur else [])
-
-
-def profile_page(item: Item) -> None:
-    """One profile: what it starts, the refusal vector, start / edit / save as."""
-    notice = ""
-    while True:
-        try:
-            prof = _prof.load(item.profile_path)
-        except (OSError, ValueError) as e:
-            log_page("ERROR", f"{item.profile_path.name}: {e}", None, sources=[])
-            return
-        item = profile_item(item.profile_path, prof)
-        width = max(60, min(160, shutil.get_terminal_size((120, 40)).columns - 2))
-        r = prof["refusal"]
-        lines = [BOLD + "PROFILE  " + prof["name"] + RESET, DIM + str(item.profile_path) + RESET]
-        if notice:
-            lines.append(CYAN + notice + RESET)
-        lines += ["", f"Model     {prof['model_name']}   port {prof['port']}   drafting {prof['drafting']}   "
-                      f"vision {(prof.get('vision') or {}).get('mode', 'off')}",
-                  f"Env       {' '.join(f'{k}={v}' for k, v in (prof.get('env') or {}).items()) or '-'}", "Options"]
-        lines += ["  " + x for x in _wrap_argv(prof["args"], width - 4)]
-        state = (GREEN + "ON" + RESET) if r["enabled"] else (DIM + "off" + RESET)
-        vec = _prof.vector_path(r, ROOT)
-        lines += ["", BOLD + "Refusal vector  " + RESET + state +
-                  f"   strength x{float(r['scale']):g}   layers {r['layers'][0]}-{r['layers'][1]}   mode {r['mode']}  dir {r['dir']}",
-                  f"  vector {'builtin: ' if r['vector'] == 'builtin' else ''}{vec}" + ("" if vec.is_file() else RED + "  (not found)" + RESET),
-                  f"  per request: {'on unless a request sends experimental_speed_projection=false' if r['per_request_default'] else 'off unless a request sends experimental_speed_projection=true'}"]
-        if r["enabled"]:
-            lines.append(YELLOW + "  " + REFUSAL_WARNING + RESET)
-        if item.status != "READY":
-            lines += ["", RED + item.reason + RESET]
-        lines += ["", "Enter Start   E Settings (all options)   T Refusal on/off   P Per-request default   A Save as   Esc Back",
-                  DIM + "Changes are saved to the profile (the old file is kept as .json.bak) and apply at the next start." + RESET]
-        request_clear()
-        paint("\n".join(cell_clip(x, width) for x in lines) + "\n")
-        key = (read_key() or "").lower()
-        notice = ""
-        new = json.loads(json.dumps(prof))
-        nr = new["refusal"]
-        if key in ("esc", "b", "q"):
-            return
-        if key == "enter":
-            if item.status == "READY":
-                start_profile(item)
-                return
-            notice = "not startable: " + item.reason
-            continue
-        if key in ("t", "p") and _prof.is_protected(item.profile_path):
-            notice = "the verified profile is read-only: E opens its settings, A there saves your changes as a new profile"
-            continue
-        if key == "t":
-            if not nr["enabled"] and not deepseek_confirm("Turn the refusal vector on?", REFUSAL_WARNING):
-                continue
-            nr["enabled"] = not nr["enabled"]
-        elif key == "e":
-            item = settings_page(item.profile_path) or item
-            continue
-        elif key == "p":
-            nr["per_request_default"] = not nr["per_request_default"]
-        elif key == "a":
-            sys.stdout.write("\n")
-            v = deepseek_input("New profile file name (letters, digits, . _ -; Esc cancels): ")
-            if v is None:
-                continue
-            title = deepseek_input("Shown name (Enter keeps a copy of this one): ", max_len=120)
-            copy = json.loads(json.dumps(prof))
-            copy["name"] = title.strip() if title and title.strip() else prof["name"] + " (copy)"
-            try:
-                path = _prof.save_as(PROFILES_DIR, v.strip(), copy)
-            except (_prof.ProfileError, OSError) as e:
-                notice = str(e)
-                continue
-            item = profile_item(path, copy)
-            notice = f"saved as {path.name}; now editing it"
-            continue
-        else:
-            continue
-        try:
-            _prof.save(item.profile_path, new)
-            notice = "saved"
-        except (_prof.ProfileError, OSError) as e:
-            notice = f"not saved: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -2978,7 +2451,7 @@ def launch_command_lines(prof: dict, run_path: Path, width: int) -> list[str]:
     if not info["config"]:
         lines.append(DIM + "  no Strata run config of this model was found: the official layer has nothing to add" + RESET)
     lines += [BOLD + "Server" + RESET,
-              f"  {normal_python()} {ROOT / 'serve' / 'server.py'} --engine strata --config {run_path} --port {prof['port']}"]
+              f"  {normal_python()} {SOURCE / 'serve' / 'server.py'} --engine strata --config {run_path} --port {prof['port']}"]
     lines += close_retry_lines(prof)
     server = prof.get("server") or {}
     if server:
@@ -3008,7 +2481,7 @@ def confirm_page(title: str, body: list[str], yes: str = "Enter Confirm", no: st
 
 def delete_profile(item: Item | None) -> str:
     """Del on a profile row: after a confirmation, the file moves to <profiles>/_deleted/ (found again there). Returns the notice."""
-    if item is None or item.kind != "profile" or item.profile_path is None:
+    if item is None or item.kind not in ("profile", "shape") or item.profile_path is None:
         return "Del deletes a profile: select a [profile] row first"
     path = item.profile_path
     if _prof.is_protected(path):
@@ -3033,11 +2506,60 @@ def delete_profile(item: Item | None) -> str:
     return f"moved to {dest}"
 
 
+def delete_broken_config(item: Item | None) -> str:
+    """Del on a BROKEN config row: after confirmation, moves the install config, its TUI
+    shape profile and its pack tokenizer folder into their _deleted trash (recoverable).
+    Only BROKEN rows are handled; everything else falls through to delete_profile."""
+    if item is None or item.kind != "config" or item.status != "BROKEN":
+        return delete_profile(item)
+    cfg_path = item.path
+    rt = runtime_load() or {}
+    try:
+        mine = bool(rt.get("profile")) and Path(rt["profile"]).resolve() == cfg_path.resolve()
+    except OSError:
+        mine = False
+    if mine and health(int(rt.get("port") or 0)):
+        return f"{cfg_path.name} is running on :{rt.get('port')}: stop it first (X), then delete it"
+
+    # collect the leftovers that belong to this config
+    extras: list[tuple[str, Path]] = []
+    shape = PROFILES_DIR / f"{cfg_path.stem}.json"
+    if shape.is_file():
+        extras.append(("TUI profile", shape))
+    cfg = item.cfg or {}
+    tok = cfg.get("tokenizer")
+    if tok:
+        tok_dir = Path(tok)
+        if tok_dir.is_dir() and tok_dir.parent.name == "packs":
+            extras.append(("pack folder", tok_dir))
+
+    body = [f"Config: {cfg_path}",
+            f"Name: {item.title}",
+            f"Reason: {item.reason or 'broken'}"]
+    body += [f"{label}: {p}  (moves to _deleted, recoverable)" for label, p in extras]
+    body += ["", "The model files themselves are NOT touched."]
+    if not confirm_page("Delete this broken model config?", body,
+                        yes="Enter Delete", no="Esc Keep"):
+        return "nothing deleted"
+
+    moved = []
+    for label, p in [("config", cfg_path)] + extras:
+        try:
+            dest = _prof.soft_delete(p)
+            moved.append(f"{label} -> {dest}")
+            append_log(f"Broken config cleanup: {label} {p} moved to {dest}")
+        except (_prof.ProfileError, OSError) as e:
+            moved.append(f"{label} NOT moved: {e}")
+    return "deleted: " + "; ".join(moved)
+
+
 def rename_profile(item: Item | None) -> str:
     """N on a profile row: asks for a new shown name and saves it in the profile ("name"). The file name, and so the
     run config, the log and a running model, are not touched. Returns the notice."""
-    if item is None or item.kind != "profile" or item.profile_path is None:
+    if item is None or item.kind not in ("profile", "shape") or item.profile_path is None:
         return "N renames a profile: select a [profile] row first"
+    if item.kind == "shape":
+        return rename_shape(item)
     path = item.profile_path
     if _prof.is_protected(path):
         return f"{path.name} holds the verified settings and cannot be renamed"
@@ -3045,7 +2567,7 @@ def rename_profile(item: Item | None) -> str:
         return f"{path.name} cannot be read, so it cannot be renamed: {item.reason}"
     old = item.profile.get("name", path.stem)
     sys.stdout.write("\n")
-    typed = deepseek_input(f"New name for \"{old}\" (Enter empty or Esc cancels): ", max_len=120)
+    typed = text_input(f"New name for \"{old}\" (Enter empty or Esc cancels): ", max_len=120)
     request_clear()
     new = (typed or "").strip()
     if not new or new == old:
@@ -3127,56 +2649,23 @@ def new_profile_id(model_name: str) -> str:
     return pid
 
 
-def config_profile_page(item: Item) -> None:
-    """Enter on a Qwen3.8-Flash-Next CONFIG row: open one of its profiles, make a new profile (verified options, then the
-    settings menu before the first start), or use Strata's own config as before."""
-    model = (item.cfg or {}).get("model_name")
-    mine = [x for x in profile_items() if x.profile and x.profile.get("model_name") == model]
-    options = [("open", x) for x in mine] + [("new", None), ("strata", None)]
-    pos, error = 0, ""
-    width = max(60, shutil.get_terminal_size((120, 40)).columns - 2)
-    while True:
-        lines = [BOLD + item.title + RESET, DIM + f"Strata config: {item.path}" + RESET, ""]
-        if not mine:
-            lines += ["No profile uses this model yet.", ""]
-        for i, (kind, x) in enumerate(options):
-            mark = ">" if i == pos else " "
-            text = {"open": lambda: f"Open profile: {x.profile['name']}  ({x.profile_path.name})",
-                    "new": lambda: "New profile for this model (your verified options; the settings menu opens before the first start)",
-                    "strata": lambda: "Use Strata's own config (the older load page: context, vision, VRAM only)"}[kind]()
-            lines.append(f"{BOLD if i == pos else ''}{mark} {text}{RESET}")
-        if error:
-            lines += ["", RED + error + RESET]
-        lines += ["", "↑/↓ Select   Enter Choose   Esc Back"]
-        request_clear()
-        paint("\n".join(cell_clip(x, width) for x in lines) + "\n")
-        key = (read_key() or "").lower()
-        error = ""
-        if key == "up":
-            pos = (pos - 1) % len(options)
-        elif key == "down":
-            pos = (pos + 1) % len(options)
-        elif key in ("esc", "b", "q"):
-            return
-        elif key == "enter":
-            kind, x = options[pos]
-            if kind == "open":
-                profile_page(x)
-                return
-            if kind == "strata":
-                start_via_options(item)
-                return
-            try:
-                prof = profile_from_config(item)
-                path = _prof.save_as(PROFILES_DIR, new_profile_id(prof["model_name"]), prof)
-            except (_prof.ProfileError, OSError) as e:
-                error = f"no profile made: {e}"
-                continue
-            append_log(f"Profile {path} made from {item.path}")
-            made = settings_page(path) or profile_item(path, _prof.load(path))
-            profile_page(made)
-            return
-
+def config_profile_page(item: Item, *, launch: bool = False) -> None:
+    """Launch or edit a prepared model using its working profile."""
+    # A disposable working profile opens the full settings without adding a
+    # saved shortcut. "Save as" explicitly promotes it to a real profile.
+    draft_dir = STATE_DIR / 'model-drafts'
+    try:
+        draft = draft_dir / ('model-' + _smash(str(item.path.resolve()))[:16] + '.json')
+        if not draft.exists():
+            draft_dir.mkdir(parents=True, exist_ok=True)
+            _prof.save(draft, profile_from_config(item))
+        if launch:
+            start_profile(profile_item(draft, _prof.load(draft)))
+        else:
+            settings_page(draft)
+    except (_prof.ProfileError, OSError, ValueError) as exc:
+        log_page('ERROR', str(exc), None, sources=[])
+    return
 
 def restart_profile(path: Path) -> None:
     """Stops the model this TUI started, then starts the profile again."""
@@ -3210,7 +2699,7 @@ def _settings_input(it, cur: str) -> str | None:
     presets = "   ".join(f"[{letters[i]}] {c}" for i, c in enumerate(it.choices))
     allowed = ("type a value: " + it.hint) if it.free else ""
     sys.stdout.write("\n")
-    v = deepseek_input(f"{it.label} (now {cur})  {presets}  {allowed}  Esc cancels: ", max_len=400)
+    v = text_input(f"{it.label} (now {cur})  {presets}  {allowed}  Esc cancels: ", max_len=400)
     if v is None:
         return None
     v = v.strip()
@@ -3222,7 +2711,7 @@ def _settings_input(it, cur: str) -> str | None:
 
 
 def settings_page(path: Path):
-    """All of a profile's options. Edits stay in memory until S saves them (after the full launch command is shown)."""
+    """Edit a model or profile. L launches the draft, while S saves it for future starts."""
     try:
         saved = _prof.load(path)
     except (OSError, ValueError) as e:
@@ -3266,7 +2755,8 @@ def settings_page(path: Path):
             foot.append(RED + "  " + error + RESET)
         if notice:
             foot.append(CYAN + "  " + notice + RESET)
-        foot += ["", "↑/↓ Select   Enter Change   D Restore this one   R Restore all   S Save   A Save as new profile   Esc Back"]
+        foot += ["", "↑/↓ Select   Enter Change   D Restore this option   R Restore all",
+                 "S Save   L Launch with current settings   A Save as profile   Esc Back"]
         # the list scrolls inside what the terminal can show, so the top rows are never pushed off screen
         height = shutil.get_terminal_size((120, 40)).lines
         room = max(5, height - len(head) - len(foot) - 3)       # 2 for the "more" markers, 1 so the last line does not scroll
@@ -3298,7 +2788,7 @@ def settings_page(path: Path):
                     continue
                 new = _set.apply(it, prof, text)
                 if it.key == "refusal" and new["refusal"]["enabled"] and not prof["refusal"]["enabled"]:
-                    if not deepseek_confirm("Turn the refusal vector on?", REFUSAL_WARNING):
+                    if not confirm_text("Turn the refusal vector on?", REFUSAL_WARNING):
                         continue
                 prof = new
                 notice = f"{it.label} = {it.get(prof)} (not saved yet)"
@@ -3318,11 +2808,14 @@ def settings_page(path: Path):
                             ["Changed now: " + (", ".join(_set.changed_items(prof, verified)) or "nothing")]):
                 prof = _set.restore_all(prof, verified)
                 notice = "all options back to the verified defaults (not saved yet)"
-        elif key in ("s", "a"):
+        elif key in ("s", "a", "l"):
             try:
                 _prof.validate(prof)
             except _prof.ProfileError as e:
-                error = f"cannot save: {e}"
+                error = f"cannot {'launch' if key == 'l' else 'save'}: {e}"
+                continue
+            if key == "l":
+                start_profile(profile_item(path, prof))
                 continue
             target, new_name = path, None
             if key == "s" and _prof.is_protected(path):
@@ -3330,10 +2823,10 @@ def settings_page(path: Path):
                 continue
             if key == "a":
                 sys.stdout.write("\n")
-                fid = deepseek_input("New profile file name (letters, digits, . _ -; e.g. long-chat; Esc cancels): ")
+                fid = text_input("New profile file name (letters, digits, . _ -; e.g. long-chat; Esc cancels): ")
                 if fid is None:
                     continue
-                title = deepseek_input("Shown name (e.g. Long chat; Enter = file name): ", max_len=120)
+                title = text_input("Shown name (e.g. Long chat; Enter = file name): ", max_len=120)
                 new_name = (title or "").strip() or fid.strip()
                 target = PROFILES_DIR / f"{fid.strip()}.json"
             out = json.loads(json.dumps(prof))
@@ -3388,6 +2881,11 @@ def drafter_of_start(snap: dict, prof: dict | None) -> dict:
         return {"shown": "unknown: the engine log of this start holds no \"engine started:\" line",
                 "pack": None, "mode": mode, "source": "engine log"}
     draft = _prof.flag_value(argv, "--draft-model")
+    mtp = _prof.flag_value(argv, "--mtp")
+    if mode == "mtp" and mtp and not draft:     # the MTP draft layer (Qwen4's sidecar, Flash-Next's layer): no --draft-model
+        spec = _prof.flag_value(argv, "--spec")
+        return {"shown": f"mtp · {Path(mtp).name}" + (f" · spec {spec}" if spec else ""),
+                "pack": mtp, "mode": mode, "source": "engine log + /metrics"}
     if mode == "off" or not draft:
         shown = "no drafter (its command line names no drafter file)"
     elif mode == "dflash2":
@@ -3411,23 +2909,31 @@ class LiveStatus:
 
     def _probe(self):
         rt = runtime_load() or {}
-        ports = sorted({int(rt.get("port") or 8080), 8080})
+        ports = dict.fromkeys((int(rt.get("port") or 8080), 8080))
         for port in ports:
             h = health(port)
             if not h:
                 continue
             prof = None
-            if rt.get("profile") and int(rt.get("port") or 0) == port:
+            try:
+                from strata_control import procs
+                is_same = procs.is_same
+            except Exception:                    # noqa: BLE001 - no process check: the port and model must still match
+                is_same = None
+            # the runtime file describes this server only while it is the process this TUI started (a file left by an
+            # earlier start - same port, another model - would put that start's profile and log on this line)
+            mine = _live.owned_runtime(rt, port, h, is_same)
+            if mine and rt.get("profile"):
                 try:
                     prof = _prof.load(Path(rt["profile"]))
                 except (OSError, ValueError):
                     prof = None
-            engine_log = rt.get("engine_log") if int(rt.get("port") or 0) == port else None
+            engine_log = rt.get("engine_log") if mine else None
             if not engine_log:                   # started elsewhere (Strata's Terminal or app): find its run config's log
                 key = (port, h.get("model"))
                 if key not in self._logs:
                     local = os.environ.get("LOCALAPPDATA")
-                    folders = [STATE_DIR / "run", ROOT] + ([Path(local) / "Strata" / "launch"] if local else [])
+                    folders = [STATE_DIR / "run", ROOT, setup_install_dir()] + ([Path(local) / "Strata" / "launch"] if local else [])
                     self._logs[key] = _live.engine_log_of_server(port, folders)
                 engine_log = self._logs[key]
             snap = _live.snapshot(port, engine_log, prof, ROOT if prof else None)
@@ -3452,8 +2958,270 @@ class LiveStatus:
 LIVE: LiveStatus | None = None
 
 
+# ---------------------------------------------------------------------------
+# shape engines (Hy4-Flash, Inkling-2-Mini; shape_profiles.py): the official `strata launch` writes their run config into
+# the install folder, and only the active control component's server.py starts them.  A shape profile points at that
+# config and keeps only what you changed.
+
+import shape_profiles as _shape     # noqa: E402
+
+
+def shape_install_dirs() -> list[Path]:
+    out: list[Path] = []
+    for d in (setup_install_dir(), ROOT.parent.parent / "install"):
+        try:
+            if d.is_dir() and all(d.resolve() != x.resolve() for x in out):
+                out.append(d)
+        except OSError:
+            pass
+    return out
+
+
+def shape_item(path: Path, prof: dict | None, problem: str = "") -> Item:
+    pid = _prof.profile_id(path)
+    run_path, engine_log = profile_run_paths(pid)
+    if prof is None:
+        return Item(kind="shape", title=f"[profile] {pid}", status="BROKEN", path=run_path,
+                    reason=f"{path.name}: {problem}", profile_path=path)
+    missing = _shape.missing(prof, COMPONENTS_DIR)
+    cfg = None
+    if not missing:
+        try:
+            base = _shape._read(Path(prof["base"]))
+            cfg = _shape.run_config(prof, base, log_path=engine_log,
+                                    control=_shape.control_dir(base, COMPONENTS_DIR))
+        except (OSError, ValueError) as e:
+            missing = [str(e)]
+    reason = ("missing " + "; ".join(missing)) if missing else \
+        f"{path}  ·  official config {Path(prof['base']).name}  ·  E settings  ·  Del moves it to _deleted"
+    return Item(kind="shape", title=f"[profile] {prof['name']}", status="BROKEN" if missing else "READY",
+                path=run_path, cfg=cfg, reason=reason, profile_path=path, profile=prof)
+
+
+def shape_items() -> list[Item]:
+    try:
+        made = _shape.seed(PROFILES_DIR, STATE_DIR, _shape.find_bases(shape_install_dirs()))
+        for p in made:
+            append_log(f"Shape profile made for an official config: {p}")
+    except OSError:
+        pass
+    return [shape_item(p, prof, problem) for p, prof, problem in _shape.list_profiles(PROFILES_DIR)]
+
+
+def shape_header_lines(item: Item) -> list[str]:
+    cfg = item.cfg or {}
+    ctx = _shape.arg_value(cfg.get("args") or [], "--max-context") or _shape.arg_value(cfg.get("args") or [], "--max-ctx")
+    lines = [_label("Engine:", f"{cfg.get('exe', '?')}  ·  control {Path(cfg['cwd']).name if cfg.get('cwd') else '?'}")]
+    lines.append(_label("Context:", ctx_label(int(ctx)) if ctx and ctx.isdigit() else "engine default"))
+    env = cfg.get("env") or {}
+    if env:
+        lines.append(_label("Environment:", "  ".join(f"{k}={v}" for k, v in env.items())))
+    return lines
+
+
+def start_shape(item: Item) -> None:
+    if item.status != "READY" or not item.cfg:
+        log_page("ERROR", item.reason, sources=[])
+        return
+    port = cfg_port(item.cfg)
+    live = health(port)
+    if live:
+        actual = live.get("model") or "unknown"
+        log_page("ERROR" if actual != item.cfg.get("model_name") else "RUNNING",
+                 f":{port} is already serving {actual}; stop it first (X) to start this profile", port)
+        return
+    try:
+        write_run_config(item)
+    except OSError as e:
+        log_page("ERROR", f"run config not written: {e}", port)
+        return
+    append_log(f"Shape profile {item.profile_path} -> {item.path} (engine {item.cfg.get('exe')}, "
+               f"control {item.cfg.get('cwd')}, args {' '.join(map(str, item.cfg.get('args') or []))}, "
+               f"env {item.cfg.get('env') or {}})")
+    runner = LoadRunner(item)
+    log_page("LOADING", item.cfg.get("model_name") or item.title, port,
+             extra=f"profile {_prof.profile_id(item.profile_path)} · control {Path(item.cfg['cwd']).name}",
+             sources=[LOG_FILE, Path(item.cfg["log"])], active=runner.alive, finished=runner.finish,
+             banner=f"==== MODEL READY · http://127.0.0.1:{port} ====", scroll=True,
+             header=model_header([item], 0, default_model_root()))
+
+
+def shape_settings_page(path: Path) -> None:
+    """The settings of a shape profile: each option shows its value and whether it is yours or the official config's."""
+    try:
+        prof = _shape.load(path)
+        base = _shape._read(Path(prof["base"]))
+    except (OSError, ValueError) as e:
+        log_page("ERROR", f"{path.name}: {e}", sources=[])
+        return
+    groups = _shape.grouped(prof["shape"])      # Inkling: headings like the Qwen settings page; Hy4: None, the plain list
+    opts = [o for _, g in groups for o in g] if groups else _shape.options(prof["shape"])
+    saved = json.dumps(prof["values"], sort_keys=True)
+    pos, notice = 0, ""
+    request_clear()
+    while True:
+        width = max(60, shutil.get_terminal_size((120, 40)).columns - 2)
+        eff = _shape.effective(prof, base)
+        dirty = json.dumps(prof["values"], sort_keys=True) != saved
+        control = _shape.control_dir(base, COMPONENTS_DIR)
+        head = [BOLD + f"Settings · {prof['name']}" + RESET + (f"  {YELLOW}(not saved){RESET}" if dirty else ""),
+                DIM + f"Profile: {path}" + RESET,
+                DIM + f"Official config: {prof['base']} (never written)" + RESET,
+                DIM + f"Engine: {base.get('exe')}  ·  control: {control or '?'}" + RESET, ""]
+        rows, sel = [], 0
+        if groups:
+            short = lambda s, n: s if len(s) <= n else "…" + s[-(n - 1):]      # paths: keep the file name end
+            i = 0
+            for heading, g in groups:
+                rows.append(CYAN + heading + RESET)
+                for o in g:
+                    val, who = eff[o["key"]]
+                    dflt = _shape.default_value(prof, base, o["key"])
+                    cur = val if val is not None else "(engine default)"
+                    dflt = dflt if dflt is not None else "(engine default)"
+                    tag = (YELLOW + "yours  " + RESET) if who == "profile" else \
+                          (DIM + "default" + RESET) if who == "default" else (DIM + "       " + RESET)
+                    guess = "" if o["sure"] else f" {DIM}(guessed){RESET}"
+                    if i == pos:
+                        sel = len(rows)
+                    b = BOLD if i == pos else ""
+                    rows.append(f"{b}{'>' if i == pos else ' '} {o['label'][:18]:<18}{RESET} {DIM}{short(_shape.flag_name(o), 24):<24}{RESET} "
+                                f"{tag} {(YELLOW + BOLD) if who == 'profile' else ''}{short(cur, 28):<28}{RESET} "
+                                f"{DIM}default {short(dflt, 26)}{RESET}{guess}")
+                    i += 1
+        else:
+            for i, o in enumerate(opts):
+                val, who = eff[o["key"]]
+                shown = val if val is not None else "(engine default)"
+                tag = (CYAN + "yours" + RESET) if who == "profile" else (DIM + "official" + RESET)
+                guess = "" if o["sure"] else f"  {DIM}(guessed){RESET}"
+                b = BOLD if i == pos else ""
+                rows.append(f"{b}{'>' if i == pos else ' '} {o['label']:<22}{RESET} {shown:<18} {tag}{guess}")
+            sel = pos
+        o = opts[pos]
+        if groups:     # the help is wrapped here, so the source notes at its end are not clipped off
+            foot = ["", BOLD + o["label"] + RESET + f" ({_shape.flag_name(o)})"] + \
+                   [DIM + "  " + x + RESET for x in textwrap.wrap(o["help"], max(40, width - 4))]
+        else:
+            foot = ["", DIM + "  " + o["help"] + RESET]
+        if o.get("value_unsure"):
+            foot.append(YELLOW + "  Not in --help, and the value that turns it on is written nowhere found (Strata's "
+                        "settings register calls it a flag): Enter types it.  Unset = off." + RESET)
+        if not o["sure"]:
+            foot.append(YELLOW + "  The engine has no help text for this variable: its meaning is guessed from its name. "
+                        "Change one thing at a time and compare." + RESET)
+        if notice:
+            foot += ["", CYAN + "  " + notice + RESET]
+        foot += ["", "↑/↓ Select   ←/→ Change   Enter Type a value   - Back to official   R All back to official",
+                 "S Save   L Save and launch   Esc Back"]
+        # the list scrolls inside what the terminal can show, as on the Qwen settings page
+        height = shutil.get_terminal_size((120, 40)).lines
+        room = max(5, height - len(head) - len(foot) - 3)
+        if len(rows) <= room:
+            shown_rows, above, below = rows, 0, 0
+        else:
+            top = min(max(0, sel - room // 2), len(rows) - room)
+            if top > 0 and rows[top - 1].startswith(CYAN) and sel < top - 1 + room:   # keep a heading with its first option
+                top -= 1
+            shown_rows, above, below = rows[top:top + room], top, len(rows) - (top + room)
+        body = ([DIM + f"  ↑ {above} more" + RESET] if above else []) + shown_rows + \
+               ([DIM + f"  ↓ {below} more" + RESET] if below else [])
+        paint("\n".join(cell_clip(r, width) for r in head + body + foot) + "\n")
+        key = read_key() or ""
+        k = key.lower()
+        notice = ""
+        if k == "up":
+            pos = (pos - 1) % len(opts)
+        elif k == "down":
+            pos = (pos + 1) % len(opts)
+        elif k in ("left", "right") and o["kind"] == "choice":
+            ch = o["choices"]
+            cur = eff[o["key"]][0]
+            i = ch.index(cur) if cur in ch else (-1 if k == "right" else 0)
+            prof["values"][o["key"]] = ch[(i + (1 if k == "right" else -1)) % len(ch)]
+        elif k == "enter":
+            sys.stdout.write("\n")
+            typed = text_input(f"{o['label']} (Enter empty or Esc keeps it): ", max_len=260)
+            request_clear()
+            typed = (typed or "").strip()
+            if typed:
+                trial = json.loads(json.dumps(prof))
+                trial["values"][o["key"]] = typed
+                try:
+                    _shape.validate(trial)
+                    prof = trial
+                except _shape.ShapeProfileError as e:
+                    notice = f"not changed: {e}"
+        elif key == "-":
+            prof["values"].pop(o["key"], None)
+        elif k == "r":
+            prof["values"] = {}
+        elif k in ("s", "l"):
+            try:
+                _shape.save(path, prof)
+            except (OSError, ValueError) as e:
+                notice = f"not saved: {e}"
+                continue
+            saved = json.dumps(prof["values"], sort_keys=True)
+            append_log(f"Shape profile {path} saved: {prof['values']}")
+            if k == "l":
+                request_clear()
+                start_shape(shape_item(path, prof))
+                return
+            notice = f"saved {path.name}"
+        elif k in ("esc", "q", "b"):
+            if dirty and not confirm_text("Leave without saving?", "Your changes on this page are not saved. Leave anyway?"):
+                request_clear()
+                continue
+            return
+
+
+def rename_shape(item: Item) -> str:
+    path = item.profile_path
+    if item.profile is None:
+        return f"{path.name} cannot be read, so it cannot be renamed: {item.reason}"
+    old = item.profile.get("name", path.stem)
+    sys.stdout.write("\n")
+    typed = text_input(f"New name for \"{old}\" (Enter empty or Esc cancels): ", max_len=120)
+    request_clear()
+    new = (typed or "").strip()
+    if not new or new == old:
+        return "name not changed"
+    prof = dict(item.profile, name=new)
+    try:
+        _shape.save(path, prof)
+    except (OSError, ValueError) as e:
+        return f"not renamed: {e}"
+    append_log(f"Shape profile {path} renamed: {old!r} -> {new!r}")
+    return f"renamed \"{old}\" to \"{new}\""
+
+
+def choose_model_action(item: Item) -> str | None:
+    choices = ("Launch", "Settings")
+    selected, shown = 0, None
+    while True:
+        if selected != shown:
+            width = max(1, shutil.get_terminal_size((120, 40)).columns - 1)
+            rows = [BOLD + item.title + RESET, ""]
+            rows.extend(
+                f"{CYAN}> {label}{RESET}" if index == selected else f"  {label}"
+                for index, label in enumerate(choices)
+            )
+            rows.extend(["", "↑/↓ Select   Enter Confirm   Esc Back"])
+            paint("\n".join(cell_clip(row, width) for row in rows) + "\n")
+            shown = selected
+        key = (read_key() or "").lower()
+        if key in ("up", "down"):
+            selected = 1 - selected
+        elif key == "enter":
+            return choices[selected].lower()
+        elif key in ("esc", "b", "q"):
+            return None
+
+
 def main():
     global LIVE
+    maintain_files()
     enable_ansi()
     LIVE = LiveStatus()
     model_root = default_model_root()
@@ -3479,14 +3247,25 @@ def main():
         elif key == "enter" and items:
             item = items[pos]
             request_clear()
-            if item.kind == "profile" and item.profile is not None:
-                profile_page(item)
+            if ((item.kind in ("profile", "shape") and item.profile is not None)
+                    or (item.kind in ("config", "shape_model") and item.status == "READY")):
+                action = choose_model_action(item)
                 request_clear()
-            elif item.kind == "config" and item.status == "READY" and item.family in FLASH_NEXT_FAMILIES:
-                config_profile_page(item)
-                request_clear()
-            elif item.kind == "config" and item.status == "READY":
-                start_via_options(item)
+                if action is None:
+                    continue
+                if item.kind == "shape_model":
+                    shape_model_page(item, launch=(action == "launch"))
+                elif item.kind == "shape":
+                    if action == "launch":
+                        start_shape(item)
+                    else:
+                        shape_settings_page(item.profile_path)
+                elif item.kind == "config":
+                    config_profile_page(item, launch=(action == "launch"))
+                elif action == "launch":
+                    start_profile(item)
+                else:
+                    settings_page(item.profile_path)
             elif item.status == "PREPARE":
                 process = prepare(item)
                 if process:
@@ -3517,16 +3296,25 @@ def main():
         elif key == "r":
             items, unsupported_count = all_items(model_root, show_unsupported)
             pos = 0
-        elif key == "e":
+        elif key in ("e", "l"):
             cur = items[pos] if items else None
-            if cur is not None and cur.kind == "profile" and cur.profile is not None:
-                settings_page(cur.profile_path)
+            if cur is not None and cur.kind == "shape" and cur.profile is not None:
+                if key == "l":
+                    start_shape(cur)
+                else:
+                    shape_settings_page(cur.profile_path)
+                items, unsupported_count = all_items(model_root, show_unsupported)
+            elif cur is not None and cur.kind == "profile" and cur.profile is not None:
+                if key == "l":
+                    start_profile(cur)
+                else:
+                    settings_page(cur.profile_path)
                 items, unsupported_count = all_items(model_root, show_unsupported)
             else:
-                notice = "E opens the settings of a profile: select a [profile] row first"
+                notice = "Select a saved profile first, or press Enter on a ready model"
         elif key == "del":
             cur = items[pos] if items else None
-            notice = delete_profile(cur)
+            notice = delete_broken_config(cur)
             items, unsupported_count = all_items(model_root, show_unsupported)
         elif key == "n":
             cur = items[pos] if items else None
@@ -3554,23 +3342,6 @@ def main():
             open_strata("#chat", items)
         elif key == "m":
             open_strata("#monitor", items)
-        elif key == "b":
-            request_clear()
-            target = None
-            if items:
-                cur = items[pos]
-                if cur.kind == "config" and cur.family == "deepseek41" and cur.status == "READY":
-                    target = cur
-                else:
-                    for cand in items:
-                        if cand.kind == "config" and cand.family == "deepseek41" and cand.status == "READY":
-                            target = cand
-                            break
-            if target is None:
-                log_page("ERROR", "No installed READY DeepSeek 4.1 config to benchmark",
-                         None, sources=[])
-            else:
-                benchmark_page(target)
         elif key == "f":
             model_root = choose_model_root(model_root)
             items, unsupported_count = all_items(model_root, show_unsupported)

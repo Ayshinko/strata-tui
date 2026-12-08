@@ -55,6 +55,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+import manager_config
 
 #: the variables the settings menu has a three-way switch for: on, off, or follow official (write nothing there)
 TAIL_SKIP = "STRATA_ROUTE_TAIL_SKIP"
@@ -373,7 +374,7 @@ def retired_notes(strata_root: Path | str) -> dict[str, str]:
     """``{name: since}`` of every setting the engine's own register calls "retired" (data/settings-register.json, which
     is scanned from the engine's code: 8 of its 1016 entries are retired in the installed one, e.g. STRATA_DF2_GATE
     "Retired in 0.2.13 (cleanup 4.5, batch D)").  {} when the file is not there."""
-    entries = (_cached_read(Path(strata_root) / "data" / "settings-register.json") or {}).get("settings")
+    entries = (_cached_read(manager_config.source_dir(Path(strata_root)) / "data" / "settings-register.json") or {}).get("settings")
     out: dict[str, str] = {}
     for entry in entries if isinstance(entries, list) else []:
         if isinstance(entry, dict) and entry.get("status") == "retired" and entry.get("name"):

@@ -120,6 +120,11 @@ def list_profiles(folder: Path) -> list[tuple[Path, dict | None, str]]:
         return []
     for p in files:
         try:
+            if json.loads(p.read_text(encoding="utf-8")).get("schema") == "strata-tui.shape-profile/1":
+                continue                       # Hy4 / Inkling: shape_profiles.py reads these
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
             prof = load(p)
             out.append((p, prof, ""))
         except (OSError, ProfileError, ValueError) as e:
@@ -292,7 +297,10 @@ def validate_refusal(r: dict) -> None:
 
 def vector_path(refusal: dict, strata_root: Path) -> Path:
     v = refusal.get("vector") or "builtin"
-    return Path(strata_root) / BUILTIN_VECTOR if v == "builtin" else Path(v)
+    if v != "builtin":
+        return Path(v)
+    import manager_config
+    return manager_config.source_dir(Path(strata_root)) / BUILTIN_VECTOR
 
 
 def refusal_args(refusal: dict, strata_root: Path) -> list[str]:

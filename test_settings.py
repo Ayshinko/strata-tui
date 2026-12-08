@@ -115,7 +115,7 @@ class DrafterPack(unittest.TestCase):
         self.assertEqual(S.dflash2_dir(self.prof), self.root / "dflash2")
 
     def test_the_words_are_the_files_of_the_folder(self):
-        self.assertEqual(S.pack_choices(self.prof), ("tuned (strata1)", "stock (selq4)", "qwen3.8-flash-next-dflash2.q4_0"))
+        self.assertEqual(S.pack_choices(self.prof), ("stock (selq4)", "tuned (strata1)"))      # the intermediate Q4_0 pack is not a preset
 
     def test_picking_the_tuned_pack_names_that_file(self):
         got = self.pick("tuned (strata1)")
@@ -156,7 +156,7 @@ class DrafterPack(unittest.TestCase):
     def test_the_menu_lists_the_files_of_this_profile_only(self):
         shown = S.with_dynamic(S.visible(self.prof), self.prof)
         packs = next(i for i in shown if i.key == "draft_model")
-        self.assertEqual(len(packs.choices), 3)
+        self.assertEqual(len(packs.choices), 2)                  # stock and tuned; the intermediate Q4_0 pack is no preset
         static = next(i for i in S.ITEMS if i.key == "draft_model")
         self.assertEqual(static.choices, ())
 
@@ -248,7 +248,8 @@ class StrataKeepsTheSettings(unittest.TestCase):
             root = manager_config.strata_root()
         except RuntimeError as e:
             self.skipTest(str(e))
-        sys.path.insert(0, str(root))
+        source = manager_config.source_dir(root)      # the ACTIVE control's serve/, not the launcher's old one
+        sys.path.insert(0, str(source))
         os.environ["STRATA_NO_PRESET"] = "1"
         try:
             from serve import server
@@ -264,6 +265,14 @@ class StrataKeepsTheSettings(unittest.TestCase):
                  "edited": S.apply(item("kv_grow"), S.apply(item("kv_resident"), S.apply(item("draft_conf"),
                                                      S.apply(item("max_context"), v, "131072"), "0.5"), "0"), "on")}
         for name, prof in cases.items():
+            # A case whose drafter or MTP sidecar file is not on this computer: Strata's start leaves those
+            # flags out (drafting.apply / draft_layer.strip), so the engine args cannot equal the profile's argv.
+            args = prof["args"]
+            missing = [args[i + 1] for i, a in enumerate(args)
+                       if a in ("--draft-model", "--mtp") and i + 1 < len(args)
+                       and not Path(args[i + 1]).exists()]
+            if missing:
+                continue                      # this case's files are not here; skip it, not the whole test
             with tempfile.TemporaryDirectory() as d:
                 cfg = P.run_config(prof, strata_root=root, components=components, log_path=Path(d) / "e.log")
                 final = server.engine_args(cfg, exe, announce=False)

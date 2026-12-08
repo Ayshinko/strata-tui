@@ -192,7 +192,7 @@ class LiveStatus(unittest.TestCase):
         snap = {"start": L.parse_start(LOG), "metrics": {"avg_tok_s": 121.9, "last_tok_s": 74.7, "slots": 2292},
                 "diffs": [], "compared": True}
         line = L.status_line(snap)
-        for part in ("engine 0.1.57", "DFlash2", "refusal-vector ON x0.5 L4-44", "avg 121.9", "2292 slots", "args = profile"):
+        for part in ("engine 0.1.57", "DFlash2", "refusal-vector ON x0.5 L4-44", "avg 121.9", "2292 expert slots", "args = profile"):
             self.assertIn(part, line)
         snap["compared"] = False
         self.assertNotIn("args = profile", L.status_line(snap))
@@ -247,7 +247,8 @@ class StrataKeepsTheProfile(unittest.TestCase):
             root = manager_config.strata_root()
         except RuntimeError as e:
             self.skipTest(str(e))
-        sys.path.insert(0, str(root))
+        source = manager_config.source_dir(root)      # the ACTIVE control's serve/, not the launcher's old one
+        sys.path.insert(0, str(source))
         os.environ["STRATA_NO_PRESET"] = "1"
         try:
             from serve import server
@@ -258,6 +259,11 @@ class StrataKeepsTheProfile(unittest.TestCase):
         if folder is None:
             self.skipTest("no active engine package")
         prof = default_profile()
+        # The profile names a DFlash2 drafter file; when it is not on this computer Strata's start leaves the
+        # drafter out (drafting.apply decides "off"), so the engine args cannot equal the profile's argv.
+        drafter = next((prof["args"][i + 1] for i, a in enumerate(prof["args"]) if a == "--draft-model" and i + 1 < len(prof["args"])), None)
+        if drafter and not Path(drafter).is_file():
+            self.skipTest(f"the profile's drafter file is not here: {drafter}")
         for enabled in (False, True):
             prof["refusal"]["enabled"] = enabled
             with tempfile.TemporaryDirectory() as d:

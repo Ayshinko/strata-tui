@@ -24,7 +24,16 @@ _DF2 = re.compile(r"DFlash2 drafter on\b")
 _MTP = re.compile(r"strata mtp: draft layer loaded\b")
 _CVEC = re.compile(r"control vector mode = (\w+), dir = (\S+), layers (\d+)\.\.(\d+) \((\d+) steered\)")
 _SLOTS = re.compile(r"expert cache auto: .*-> (\d+) slots")
+_INK_EXPERTS = re.compile(r"experts=(\d+) GPU0 \+ (\d+) GPU-1 / (\d+) host")   # strata-inkling load line
+_INK_DF2 = re.compile(r"\[InkDFlash2\] DFlash 2 drafter on")
+_INK_NODRAFT = re.compile(r"\[InkDFlash2\] this run has no drafter")
 _FALLBACK = re.compile(r"Drafting: (MTP|off) \(([^)]*)\)")
+_Q4_MTP = re.compile(r"^MTP: weights \d")                       # strata-q4-lite load line: "MTP: weights 203 MiB (fp32), ..."
+_EXE_VERSION = re.compile(r"[\\/](\d+(?:\.\d+)+)-[^\\/]+[\\/][^\\/]+$")   # ...\engine\0.1.74-windows-x86_64-cuda-cuda13\strata-q4-lite.exe
+#: /metrics engine.drafting words this status line knows (Strata's own answer for the engine that is up)
+_METRIC_DRAFTERS = ("dflash2", "mtp", "off")
+#: engine families with no control vector (the refusal vector is a Flash-Next engine option): no refusal-vector text
+_NO_CVEC_ARCHES = ("qwen4exp_q4_lite",)
 
 
 def fetch_json(port: int, path: str, timeout: float = 0.6) -> dict | None:
@@ -74,9 +83,11 @@ def parse_start(segment: str) -> dict:
         m = _VERSION.search(line)
         if m:
             out["version"] = m.group(1)
-        if _DF2.search(line):
+        if _DF2.search(line) or _INK_DF2.search(line):
             out["drafter"] = "dflash2"
-        elif _MTP.search(line) and out["drafter"] != "dflash2":
+        elif _INK_NODRAFT.search(line):
+            out["drafter"] = "off"
+        elif (_MTP.search(line) or _Q4_MTP.search(line)) and out["drafter"] != "dflash2":
             out["drafter"] = "mtp"
         m = _CVEC.search(line)
         if m:
@@ -85,6 +96,15 @@ def parse_start(segment: str) -> dict:
         m = _SLOTS.search(line)
         if m:
             out["slots"] = int(m.group(1))
+        m = _INK_EXPERTS.search(line)
+        if m:
+            gpu = int(m.group(1)) + int(m.group(2))
+            out["slots"] = gpu
+            out["experts_total"] = gpu + int(m.group(3))
+    if out["version"] is None and out["exe"]:
+        m = _EXE_VERSION.search(out["exe"])        # no "session is up (engine X)" line (strata-q4-lite): the engine folder's version
+        if m:
+            out["version"] = m.group(1)
     if out["drafter"] == "unknown" and out["version"] and out["argv"] is not None:
         if "--draft" not in out["argv"] and "--mtp" not in out["argv"]:
             out["drafter"] = "off"
@@ -139,7 +159,29 @@ def metrics_view(m: dict | None) -> dict:
     return {"state": live.get("state"), "tok_s": live.get("tok_s"), "last_tok_s": last.get("decode_tok_s"),
             "last_projection": last.get("projection"), "avg_tok_s": avg, "cvec": eng.get("cvec"),
             "spec": eng.get("spec"), "slots": eng.get("expert_slots"), "engine": eng.get("engine"),
-            "vram_free_mib": eng.get("vram_free_mib")}
+            "vram_free_mib": eng.get("vram_free_mib"), "drafting": eng.get("drafting"), "arch": eng.get("arch")}
+
+
+def owned_runtime(rt: dict | None, port: int, health: dict | None, is_same=None) -> bool:
+    """Is the server on `port` the one this TUI's runtime file says it started?  Only then do its profile and engine log
+    describe it.  The port must match, the model the server names (/api/health "model") must be the file's model_name,
+    and, when `is_same` (strata_control.procs.is_same) is given, the file's process must still be that process (pid,
+    token and command line).  A file left behind by an earlier start fails these and is not believed."""
+    rt = rt or {}
+    try:
+        if int(rt.get("port") or 0) != int(port):
+            return False
+    except (TypeError, ValueError):
+        return False
+    if (health or {}).get("model") != rt.get("model_name"):
+        return False
+    if is_same is not None:
+        token, cmd = rt.get("process_token"), rt.get("process_cmd")
+        try:
+            return bool(token and cmd and is_same(int(rt.get("pid") or 0), token, cmd))
+        except Exception:  # noqa: BLE001 - a process check that cannot answer is not a yes
+            return False
+    return True
 
 
 def engine_log_of_server(port: int, folders: list[Path]) -> str | None:
@@ -167,6 +209,8 @@ def snapshot(port: int, engine_log: Path | str | None, profile: dict | None = No
     except Exception:
         start = {"drafter": "unknown"}
     view = metrics_view(fetch_json(port, "/metrics"))
+    if view.get("drafting") in _METRIC_DRAFTERS:
+        start["drafter"] = view["drafting"]         # /metrics engine.drafting: the server's own answer wins over the log's lines
     diffs: list[str] = []
     compared = bool(profile is not None and strata_root is not None and start.get("argv"))
     if compared:
@@ -185,7 +229,9 @@ def status_line(snap: dict) -> str:
     s, m = snap.get("start") or {}, snap.get("metrics") or {}
     drafter = {"dflash2": "DFlash2", "mtp": "MTP", "off": "no drafter"}.get(s.get("drafter"), "drafter ?")
     cv = s.get("cvec")
-    if cv:
+    if m.get("arch") in _NO_CVEC_ARCHES:
+        cvec = ""
+    elif cv:
         cvec = f"refusal-vector ON x{s.get('cvec_scale', '?')} L{cv['first']}-{cv['last']}"
     elif m.get("cvec") not in (None, "0", 0):
         cvec = f"refusal-vector ON ({m['cvec']})"
@@ -197,12 +243,14 @@ def status_line(snap: dict) -> str:
     if m.get("tok_s"):
         speed.append(f"{m['tok_s']} tok/s now")
     if m.get("last_tok_s"):
-        speed.append(f"last {m['last_tok_s']}")
+        speed.append(f"last {m['last_tok_s']} tok/s")
     if m.get("avg_tok_s"):
-        speed.append(f"avg {m['avg_tok_s']}")
+        speed.append(f"avg {m['avg_tok_s']} tok/s")
     slots = m.get("slots") or s.get("slots")
-    parts = [f"engine {s.get('version') or m.get('engine') or '?'}", drafter, cvec,
-             " · ".join(speed) or "no requests yet", f"{slots} slots" if slots else ""]
+    total = s.get("experts_total")
+    slot_txt = (f"{slots}/{total} experts in VRAM" if total else f"{slots} expert slots") if slots else ""
+    parts = [" · ".join(speed) or "no requests yet", slot_txt,
+             f"engine {s.get('version') or m.get('engine') or '?'}", drafter, cvec]
     diffs = snap.get("diffs") or []
     parts.append(f"{len(diffs)} arg difference(s) from the profile" if diffs else ("args = profile" if snap.get("compared") else ""))
     return "  ".join(p for p in parts if p)
