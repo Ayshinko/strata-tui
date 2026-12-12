@@ -499,7 +499,10 @@ def validate_own_headers(folder: Path, family: str, model: str) -> HeaderCheck:
     details = official_models(family)[model]
     names = details.get("shards")
     if not isinstance(names, list):
-        names = [definition["file"].format(q=model, i=1)]
+        if definition.get("qwen4"):
+            names = [qwen4_shard1(model)]
+        else:
+            names = [definition["file"].format(q=model, i=1)]
     pick = getattr(strata_setup, "dsv41_pick", lambda d, n: d / n)
     shards = [pick(folder, n) for n in names]
     arch = definition.get("arch")
@@ -513,13 +516,20 @@ def validate_own_headers(folder: Path, family: str, model: str) -> HeaderCheck:
                 raise ValueError(f"missing shard: {path.name}")
             pins = definition.get("sha256", {})
             pin = pins.get(path.name)
-            if pin is None or path.stat().st_size != pin[0]:
+            if pin is None and definition.get("qwen4"):
+                # QWEN4_FAMILIES has no family-level sha256 table; each quant pins its own shard in qwen4_family
+                row = q4_row(model)
+                pin = row["shard1"] if row and isinstance(row.get("shard1"), (list, tuple)) else None
+            expected_size = pin[1] if pin is not None and definition.get("qwen4") else pin[0] if pin is not None else None
+            if expected_size is None or path.stat().st_size != expected_size:
                 raise ValueError(f"{path.name}: size does not match the official pinned file")
             report = inspect_metadata(path)
             md = GGUFFile(path).metadata
-            if i == 0 and report.get("architecture") != arch:
-                raise ValueError(f"Architecture is {report.get('architecture')!r}; {family} requires {arch!r}")
-            if report.get("architecture") not in (None, arch):
+            # Qwen4 GGUF headers say 'qwen4exp'; the family arch 'qwen4exp_q4_lite' is the Strata shape name
+            header_arch = "qwen4exp" if definition.get("qwen4") else arch
+            if i == 0 and report.get("architecture") != header_arch:
+                raise ValueError(f"Architecture is {report.get('architecture')!r}; {family} requires {header_arch!r}")
+            if report.get("architecture") not in (None, header_arch):
                 raise ValueError(f"{path.name}: inconsistent architecture")
             if len(shards) > 1 and (md.get("split.no") != i or md.get("split.count") != len(shards)):
                 raise ValueError(f"{path.name}: inconsistent split metadata")
@@ -728,7 +738,8 @@ def official_families() -> dict:
     """All installer routes, not only Flash-Next's packed GGUF families."""
     return {**getattr(strata_setup, "FAMILIES", {}),
             **getattr(strata_setup, "OWN_PATH_FAMILIES", {}),
-            **getattr(strata_setup, "MULTI_FILE_FAMILIES", {})}
+            **getattr(strata_setup, "MULTI_FILE_FAMILIES", {}),
+            **getattr(strata_setup, "QWEN4_FAMILIES", {})}
 
 
 def official_models(family: str) -> dict:
@@ -752,11 +763,29 @@ def official_file_identity(first: Path) -> tuple[str, str] | None:
             elif "file" in definition:
                 names = [definition["file"].format(q=model, i=1) if "models" in definition
                          else strata_setup.model_file(definition, model, 1)]
+            elif definition.get("qwen4"):
+                # QWEN4_FAMILIES has no "file": each quant's published first shard is in qwen4_family.GGUF_QUANTS
+                names = [qwen4_shard1(model)]
             else:
                 names = []
             if first.name in names:
                 return family, model
     return None
+
+
+def q4_row(model: str):
+    """One Qwen4 quant's row of qwen4_family.GGUF_QUANTS, or None."""
+    try:
+        import strata_control.qwen4_family as q4
+    except ImportError:
+        return None
+    return q4.GGUF_QUANTS.get(model)
+
+
+def qwen4_shard1(model: str) -> str | None:
+    """The published first-shard name of one Qwen4 quant (qwen4_family.GGUF_QUANTS), or None."""
+    row = q4_row(model)
+    return row["shard1"][0] if row and isinstance(row.get("shard1"), (list, tuple)) and row["shard1"] else None
 
 
 def family_title(family: str | None) -> str:
@@ -963,9 +992,19 @@ def shape_gguf_bases() -> dict[str, Path]:
     out: dict[str, Path] = {}
     for base in _shape.find_bases(shape_install_dirs()):
         try:
-            native = _shape.arg_value(_shape._read(base).get("args") or [], "--native")
+            cfg = _shape._read(base)
+            native = _shape.arg_value(cfg.get("args") or [], "--native")
             if native and native.lower().endswith(".gguf"):
                 out.setdefault(str(Path(native).resolve()).casefold(), base)
+            # A Qwen4 GGUF build's --native is setup's prepared trunk, not the downloaded file: map the
+            # published first shard in the folder setup read it from (own_gguf_dir, else --ple-gguf's folder).
+            if _shape.shape_of(cfg) == "q4_lite":
+                fam, mod, _, _ = config_identity(base)
+                shard1 = qwen4_shard1(mod) if fam and mod else None
+                ple = _shape.arg_value(cfg.get("args") or [], "--ple-gguf")
+                folder = cfg.get("own_gguf_dir") or (str(Path(ple).parent) if ple else None)
+                if shard1 and folder:
+                    out.setdefault(str((Path(folder) / shard1).resolve()).casefold(), base)
         except (OSError, ValueError):
             pass
     return out
@@ -979,7 +1018,7 @@ def shape_model_draft(base: Path) -> Path:
 def shape_model_item(first: Path, shape: str, bases: dict[str, Path]) -> Item:
     """A MODEL row for a shape-engine GGUF: launchable through the official config that uses it."""
     fam = _shape.SHAPES[shape]["title"]
-    stem = first.stem
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", first.stem)      # a split GGUF's first shard: name the build, not the shard
     label = stem[len(fam) + 1:] if stem.casefold().startswith(fam.casefold() + "-") else stem
     title = f"{fam} {label}"
     try:
@@ -1043,6 +1082,18 @@ def gguf_items(root: Path, covered_keys: set[tuple]) -> tuple[list[Item], list[I
                     row = shape_model_item(first, shape, shape_bases)
                     if row.status != "NO CONFIG":      # no official config uses it: not shown, not counted
                         supported.append(row)
+                    continue
+            elif official_families().get(identity[0], {}).get("qwen4"):
+                # Qwen4-35B-A3B runs on the q4_lite shape engine and installed_configs skips shape configs, so a
+                # GGUF build an official config was made from is a shape MODEL row (like Inkling's), not PREPARE.
+                if shape_bases is None:
+                    shape_bases = shape_gguf_bases()
+                try:
+                    known = str(first.resolve()).casefold() in shape_bases
+                except OSError:
+                    known = False
+                if known:
+                    supported.append(shape_model_item(first, "q4_lite", shape_bases))
                     continue
             auxiliary_family = next((f for f, d in official_families().items()
                                      if any(first.name in (n, getattr(strata_setup, 'DSV41_LEGACY_NAMES', {}).get(n))
