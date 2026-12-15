@@ -195,17 +195,25 @@ def read_key(timeout: float | None = None) -> str | None:
             ready, _, _ = select.select([sys.stdin], [], [], timeout)
             if not ready:
                 return None
-        ch = sys.stdin.read(1)
-        if ch == "\x1b":
-            ready, _, _ = select.select([sys.stdin], [], [], 0.03)
-            if ready:
-                seq = sys.stdin.read(2)
-                keys = {"[3": "DEL", "[5": "PGUP", "[6": "PGDN"}
-                if seq in keys and sys.stdin.read(1) == "~":
-                    return keys[seq]
-                return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT",
-                        "[H": "HOME", "[F": "END", "OH": "HOME", "OF": "END"}.get(seq, "ESC")
-            return "ESC"
+        # Read the fd directly: sys.stdin buffers the whole escape sequence, so arrow keys came back as ESC.
+        b = os.read(fd, 1)
+        if b == b"\x1b":
+            seq = b""
+            while True:
+                ready, _, _ = select.select([fd], [], [], 0.05)
+                if not ready:
+                    break
+                seq += os.read(fd, 16)
+                if len(seq) >= 2 and (seq[-1:].isalpha() or seq.endswith(b"~")):
+                    break
+            text = seq.decode("utf-8", "ignore")
+            if text[:1] == "O":
+                text = "[" + text[1:]
+            return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT", "[H": "HOME", "[F": "END",
+                    "[1~": "HOME", "[4~": "END", "[3~": "DEL", "[5~": "PGUP", "[6~": "PGDN"}.get(text, "ESC")
+        if b and b[0] >= 0xC0:
+            b += os.read(fd, 1 if b[0] < 0xE0 else 2 if b[0] < 0xF0 else 3)
+        ch = b.decode("utf-8", "ignore")
         if ch in ("\r", "\n"):
             return "ENTER"
         return ch.lower()
